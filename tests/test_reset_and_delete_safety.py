@@ -293,14 +293,15 @@ def test_supabase_delete_profile_uses_atomic_rpc_and_propagates_errors():
         )
         mock_sb.table.assert_not_called()
 
-    # 2. Unexpected Auth Admin error fails BEFORE calling DB RPC
+    # 2. Data is deleted first; an Auth Admin error afterwards is only logged
+    # (deleting the login first left data without a login when the RPC failed).
     mock_sb_auth_err = MagicMock()
     mock_sb_auth_err.auth.admin.delete_user.side_effect = RuntimeError("Auth service timeout")
+    mock_sb_auth_err.rpc.return_value.execute.return_value = MagicMock(data={"status": "success"})
     with patch("app.services.supabase_db_service.get_supabase", return_value=mock_sb_auth_err):
-        with pytest.raises(AppException) as exc_info:
-            SupabaseDbService.delete_profile("patient-abc")
-        assert exc_info.value.status_code == 502
-        mock_sb_auth_err.rpc.assert_not_called()
+        SupabaseDbService.delete_profile("patient-abc")
+        mock_sb_auth_err.rpc.assert_called_once()
+        mock_sb_auth_err.auth.admin.delete_user.assert_called_once_with("patient-abc")
 
     # 3. RPC failure raises 500 instead of silently returning None (204)
     mock_sb_rpc_err = MagicMock()
@@ -310,6 +311,7 @@ def test_supabase_delete_profile_uses_atomic_rpc_and_propagates_errors():
             SupabaseDbService.delete_profile("patient-abc")
         assert exc_info.value.status_code == 500
         mock_sb_rpc_err.table.assert_not_called()
+        mock_sb_rpc_err.auth.admin.delete_user.assert_not_called()  # login kept
 
     # 4. Empty UID rejected
     with pytest.raises(BadRequestException):

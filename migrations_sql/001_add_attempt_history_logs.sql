@@ -237,9 +237,12 @@ BEGIN
 END;
 $$;
 
+-- Supabase grants EXECUTE on new public functions to anon / authenticated
+-- explicitly, so revoking from PUBLIC alone is not enough: without this,
+-- anyone with the public anon key could write attempts for any child.
 REVOKE ALL ON FUNCTION public.record_attempt_atomic(
     TEXT, TEXT, TEXT, TEXT, INTEGER, TIMESTAMPTZ, INTEGER, TEXT, DATE, TEXT
-) FROM PUBLIC;
+) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION public.record_attempt_atomic(
     TEXT, TEXT, TEXT, TEXT, INTEGER, TIMESTAMPTZ, INTEGER, TEXT, DATE, TEXT
 ) TO service_role;
@@ -257,18 +260,28 @@ SELECT
     a.level_key,
     a.score,
     a.attempted_at,
-    0,
-    NULL,
-    COALESCE((a.attempted_at AT TIME ZONE 'UTC')::DATE, (NOW() AT TIME ZONE 'UTC')::DATE),
+    -- Users are in Pakistan: date old attempts by local time, so practice
+    -- between 00:00 and 05:00 isn't put on the previous day.
+    300,
+    'Asia/Karachi',
+    COALESCE(
+        (COALESCE(a.attempted_at, a.created_at) AT TIME ZONE 'Asia/Karachi')::DATE,
+        (NOW() AT TIME ZONE 'Asia/Karachi')::DATE
+    ),
     'backfill_attempt_' || a.id::TEXT,
     'backfill_best_attempt',
     COALESCE(a.attempted_at, a.created_at, NOW())
 FROM public.attempts a
+-- Only items with no history at all. After go-live every attempt gets a
+-- live log row, so re-running this file must not copy them again (that
+-- doubled "practised" counts and skewed accuracy).
 WHERE NOT EXISTS (
     SELECT 1
     FROM public.attempt_history_logs h
     WHERE h.patient_uid = a.patient_uid
-      AND h.idempotency_key = 'backfill_attempt_' || a.id::TEXT
+      AND h.item_id = a.item_id
+      AND h.alphabet_name = a.alphabet_name
+      AND h.level_key = a.level_key
 );
 
 COMMIT;

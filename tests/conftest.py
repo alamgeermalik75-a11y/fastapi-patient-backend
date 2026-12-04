@@ -14,6 +14,8 @@ TEST_DATABASE_URL = "sqlite+aiosqlite:///:memory:"
 
 # Ensure tests run against local SQLite database without external Supabase calls
 settings.SUPABASE_SERVICE_ROLE_KEY = ""
+# Tests use the X-Patient-UID development shortcut (production default is off).
+settings.ENVIRONMENT = "development"
 
 test_engine = create_async_engine(
     TEST_DATABASE_URL,

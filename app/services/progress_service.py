@@ -603,6 +603,29 @@ class ProgressService:
         return list(passes_by_item.values())
 
     @staticmethod
+    async def get_practice_streak(
+        session: AsyncSession,
+        patient_uid: str,
+        tz_offset_minutes: int = 0,
+        iana_timezone: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from app.services.streak_helper import compute_streak
+
+        user_tz = resolve_user_tz(tz_offset_minutes, iana_timezone)
+        today_local = datetime.now(user_tz).date()
+        logs_stmt = select(AttemptHistoryLog.effective_local_date).where(
+            AttemptHistoryLog.patient_uid == patient_uid
+        )
+        days = {d for d in (await session.execute(logs_stmt)).scalars().all() if d}
+        if not days:
+            attempts_stmt = select(Attempt.attempted_at).where(Attempt.patient_uid == patient_uid)
+            for ts in (await session.execute(attempts_stmt)).scalars().all():
+                if ts:
+                    ts = ts if ts.tzinfo else ts.replace(tzinfo=timezone.utc)
+                    days.add(ts.astimezone(user_tz).date())
+        return compute_streak(days, today_local)
+
+    @staticmethod
     async def get_calendar_progress(
         session: AsyncSession,
         patient_uid: str,

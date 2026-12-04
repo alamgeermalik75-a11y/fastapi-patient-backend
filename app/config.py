@@ -11,7 +11,12 @@ class Settings(BaseSettings):
         extra="ignore"
     )
 
-    ENVIRONMENT: str = "development"
+    # Production unless told otherwise: development mode accepts the
+    # X-Patient-UID header without a login and shows /docs.
+    ENVIRONMENT: str = "production"
+    # Key for system-only endpoints (therapist request accept / reject).
+    # Empty = those endpoints are switched off.
+    INTERNAL_API_KEY: str = ""
     PORT: int = 8000
 
     # Database

@@ -1080,21 +1080,9 @@ class SupabaseDbService:
 
         sb = get_supabase()
 
-        # 1. Remove Supabase Auth user if one exists for this UID; tolerate
-        # only "not found" (custom-JWT patients may not have an auth.users row).
-        try:
-            sb.auth.admin.delete_user(uid)
-        except Exception as auth_err:
-            err_msg = str(auth_err).lower()
-            if "not found" not in err_msg and "404" not in err_msg:
-                logger.error("Failed deleting auth user for %s: %s", uid, auth_err)
-                raise AppException(
-                    status_code=502,
-                    detail="Failed to delete patient authentication account.",
-                ) from auth_err
-
-        # 2. Atomically delete all patient-owned relational rows via Postgres RPC
-        # so partial failures roll back across all tables and never return 204.
+        # 1. Delete the child's data first, atomically (Postgres RPC), so a
+        # failure leaves the account fully intact instead of a login with no
+        # account or data with no login.
         try:
             rpc_res = sb.rpc(
                 "delete_patient_profile_atomic", {"p_patient_uid": uid}
@@ -1107,11 +1095,46 @@ class SupabaseDbService:
         except AppException:
             raise
         except Exception as db_err:
-            logger.error("Atomic profile deletion failed for %s: %s", uid, db_err)
-            raise AppException(
-                status_code=500,
-                detail="Failed to delete patient profile atomically.",
-            ) from db_err
+            if not SupabaseDbService._is_missing_db_object(db_err):
+                logger.error("Atomic profile deletion failed for %s: %s", uid, db_err)
+                raise AppException(
+                    status_code=500,
+                    detail="Failed to delete patient profile atomically.",
+                ) from db_err
+            # Migration 002 not run yet: delete table by table as before.
+            logger.warning("delete RPC unavailable (%s) - deleting step by step", db_err)
+            SupabaseDbService._delete_profile_legacy(sb, uid)
+
+        # 2. Only then remove the Supabase Auth user, if there is one
+        # (custom-JWT patients usually have no auth.users row). The data is
+        # already gone, so a failure here is logged, not returned as an error.
+        try:
+            sb.auth.admin.delete_user(uid)
+        except Exception as auth_err:
+            err_msg = str(auth_err).lower()
+            if "not found" not in err_msg and "404" not in err_msg:
+                logger.error("Auth user not deleted for %s: %s", uid, auth_err)
+
+    @staticmethod
+    def _delete_profile_legacy(sb, uid: str) -> None:
+        for tbl in (
+            "attempts", "attempt_history_logs", "progress_events", "focus_sound",
+            "notifications", "patient_requests", "patients", "appointments",
+            "ratings", "profiles",
+        ):
+            try:
+                sb.table(tbl).delete().eq("patient_uid", uid).execute()
+            except Exception as e:
+                logger.warning("Legacy delete: %s not cleared for %s: %s", tbl, uid, e)
+        for tbl in ("auth_tokens", "refresh_sessions"):
+            try:
+                sb.table(tbl).delete().eq("user_id", uid).execute()
+            except Exception as e:
+                logger.warning("Legacy delete: %s not cleared for %s: %s", tbl, uid, e)
+        try:
+            sb.table("users").delete().eq("id", uid).execute()
+        except Exception as e:
+            logger.warning("Legacy delete: user row not removed for %s: %s", uid, e)
 
 
     @staticmethod
@@ -1660,6 +1683,57 @@ class SupabaseDbService:
         }
 
     @staticmethod
+    def get_practice_streak(
+        current_uid: str,
+        tz_offset_minutes: int = 0,
+        iana_timezone: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from app.services.calendar_progress_helper import resolve_user_tz, parse_local_date
+        from app.services.streak_helper import compute_streak
+
+        sb = get_supabase()
+        user_tz = resolve_user_tz(tz_offset_minutes, iana_timezone)
+        today_local = datetime.now(user_tz).date()
+        days = set()
+        # Only the last ~13 months: enough for the week, the current streak
+        # and the best streak, and it keeps the request small and fast.
+        since = (today_local - timedelta(days=400)).isoformat()
+        try:
+            # Every attempt with its local day (migration 001).
+            offset, page = 0, 1000
+            while True:
+                res = (
+                    sb.table("attempt_history_logs")
+                    .select("effective_local_date")
+                    .eq("patient_uid", current_uid)
+                    .gte("effective_local_date", since)
+                    .order("effective_local_date", desc=True)
+                    .range(offset, offset + page - 1)
+                    .execute()
+                )
+                batch = res.data or []
+                for r in batch:
+                    d = parse_local_date(r.get("effective_local_date"))
+                    if d is not None:
+                        days.add(d)
+                if len(batch) < page:
+                    break
+                offset += page
+        except Exception as e:
+            # Before migration 001: only the days in the best-score table
+            # (fewer days than really practised, but never made up).
+            logger.warning("streak: attempt_history_logs unavailable (%s), using attempts", e)
+            res = sb.table("attempts").select("attempted_at,created_at").eq("patient_uid", current_uid).execute()
+            for r in res.data or []:
+                d = parse_local_date(
+                    None, r.get("attempted_at") or r.get("created_at"),
+                    tz_offset_minutes, iana_timezone,
+                )
+                if d is not None:
+                    days.add(d)
+        return compute_streak(days, today_local)
+
+    @staticmethod
     def get_calendar_progress(
         current_uid: str,
         year: Optional[int] = None,
@@ -1759,16 +1833,63 @@ class SupabaseDbService:
         except AppException:
             raise
         except Exception as e:
-            logger.error("Atomic reset_progress failed for %s: %s", uid, e)
-            raise AppException(
-                status_code=500,
-                detail="Failed to reset progress safely.",
-            ) from e
+            if not SupabaseDbService._is_missing_db_object(e):
+                logger.error("Atomic reset_progress failed for %s: %s", uid, e)
+                raise AppException(
+                    status_code=500,
+                    detail="Failed to reset progress safely.",
+                ) from e
+            # The SQL migrations (001/002) are not on this database yet:
+            # reset the way it was done before them, so the button keeps
+            # working whatever order the deploy happens in.
+            logger.warning("reset RPC unavailable (%s) - using step-by-step reset", e)
+            SupabaseDbService._reset_progress_legacy(sb, uid)
 
         return {
             "status": "success",
             "message": "All progress and attempts reset to zero successfully.",
         }
+
+    @staticmethod
+    def _is_missing_db_object(error: Exception) -> bool:
+        """True when a database function / table from the SQL migrations
+        doesn't exist yet (PostgREST PGRST202, Postgres 42883 / 42P01)."""
+        text = str(error).lower()
+        return any(
+            marker in text
+            for marker in (
+                "pgrst202",
+                "could not find the function",
+                "42883",
+                "42p01",
+                "does not exist",
+            )
+        )
+
+    @staticmethod
+    def _reset_progress_legacy(sb, uid: str) -> None:
+        # The child's attempts must go, otherwise the reset didn't happen.
+        try:
+            sb.table("attempts").delete().eq("patient_uid", uid).execute()
+        except Exception as e:
+            logger.error("Legacy reset: deleting attempts failed for %s: %s", uid, e)
+            raise AppException(
+                status_code=500,
+                detail="Failed to reset progress safely.",
+            ) from e
+        for table in ("progress_events", "attempt_history_logs"):
+            try:
+                sb.table(table).delete().eq("patient_uid", uid).execute()
+            except Exception as e:  # table may not exist yet
+                logger.warning("Legacy reset: %s not cleared for %s: %s", table, uid, e)
+        try:
+            sb.table("focus_sound").update({
+                "alphabet_name": "bay",
+                "sound": "ب",
+                "progress": 0.0,
+            }).eq("patient_uid", uid).execute()
+        except Exception as e:
+            logger.warning("Legacy reset: focus_sound not reset for %s: %s", uid, e)
 
     @staticmethod
     def get_attempt_history(

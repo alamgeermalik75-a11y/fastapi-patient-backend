@@ -76,13 +76,35 @@ async def get_current_user(
                         )
                     return user
             except UnauthorizedException:
-                # If access token has expired or is invalid (e.g. Firebase JWT), allow falling back to X-Patient-UID
-                pass
+                # An expired / invalid token is a 401 so the app renews its
+                # login. Falling back to X-Patient-UID here let anyone act as
+                # any child just by sending their id with a junk token.
+                if not settings.is_development:
+                    raise
 
-    if x_patient_uid and x_patient_uid.strip():
+    # Header-only identity is a local development convenience, never
+    # accepted in production.
+    if settings.is_development and x_patient_uid and x_patient_uid.strip():
         return AuthenticatedUser(uid=x_patient_uid.strip(), role="patient")
 
     raise UnauthorizedException("Unauthorized")
+
+
+async def require_internal_key(
+    x_internal_key: Optional[str] = Header(None, alias="X-Internal-Key"),
+) -> None:
+    """Guards system-only endpoints (e.g. a doctor accepting a patient).
+
+    They are off unless INTERNAL_API_KEY is configured, and then need that
+    key; a patient's login is not enough.
+    """
+    import hmac
+
+    expected = (settings.INTERNAL_API_KEY or "").strip()
+    if not expected or not x_internal_key or not hmac.compare_digest(
+        x_internal_key.strip(), expected
+    ):
+        raise ForbiddenException("Not allowed")
 
 
 async def get_current_patient_uid(

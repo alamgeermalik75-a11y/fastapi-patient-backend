@@ -115,6 +115,27 @@ async def get_calendar_progress(
         iana_timezone=iana_timezone,
     )
 
+@router.get("/streak")
+async def get_practice_streak(
+    tz_offset_minutes: int = Query(0, ge=-720, le=840),
+    iana_timezone: Optional[str] = Query(None, max_length=100),
+    current_uid: str = Depends(get_current_user_uid),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Practice streak from the days the child practised (local time):
+    current and best streak, this week's days (Mon-Sun) and milestones
+    (3, 7, 14, 30, 50, 100 days; earned ones stay earned).
+    """
+    if settings.SUPABASE_SERVICE_ROLE_KEY:
+        return SupabaseDbService.get_practice_streak(
+            current_uid, tz_offset_minutes=tz_offset_minutes, iana_timezone=iana_timezone
+        )
+    return await ProgressService.get_practice_streak(
+        db, current_uid, tz_offset_minutes=tz_offset_minutes, iana_timezone=iana_timezone
+    )
+
+
 @router.get("/history", response_model=List[AttemptResponse])
 async def get_practice_history(
     alphabet_name: Optional[str] = Query(None),

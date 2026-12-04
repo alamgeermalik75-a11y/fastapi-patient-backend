@@ -3,7 +3,7 @@ from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy import select, and_, desc
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
-from app.core.security import get_current_user_uid
+from app.core.security import get_current_user_uid, require_internal_key
 from app.models.therapist import Therapist, Patient, PatientRequest
 from app.models.profile import Profile
 from app.schemas.therapist import (
@@ -201,7 +201,7 @@ async def unregister_my_doctor(
     await db.commit()
     return None
 
-@router.post("/requests/{request_id}/accept")
+@router.post("/requests/{request_id}/accept", dependencies=[Depends(require_internal_key)])
 async def accept_patient_request(
     request_id: str,
     db: AsyncSession = Depends(get_db)
@@ -253,7 +253,7 @@ async def accept_patient_request(
     return {"success": True, "message": "Request accepted successfully.", "request_id": request_id}
 
 
-@router.post("/requests/{request_id}/reject")
+@router.post("/requests/{request_id}/reject", dependencies=[Depends(require_internal_key)])
 async def reject_patient_request(
     request_id: str,
     db: AsyncSession = Depends(get_db)
