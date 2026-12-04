@@ -8,6 +8,9 @@ class CreateAttemptRequest(BaseModel):
     level_key: str = Field(..., pattern=r"^(words|sentences|fillBlanks|poems|story)$")
     score: int = Field(..., ge=0, le=100)
     client_timestamp: Optional[datetime] = None
+    tz_offset_minutes: Optional[int] = Field(default=None, ge=-720, le=840)
+    iana_timezone: Optional[str] = Field(default=None, max_length=100)
+    idempotency_key: Optional[str] = Field(default=None, max_length=128)
 
     @field_validator("item_id", "alphabet_name")
     @classmethod
@@ -66,3 +69,54 @@ class ProgressOverviewResponse(BaseModel):
     completed_alphabets: List[str] = []
     daily_history: List[Dict[str, Any]] = []
     weekly_history: List[Dict[str, Any]] = []
+
+
+class CalendarPeriodStats(BaseModel):
+    practised: int = 0
+    avg_accuracy: float = 0.0
+    passed: int = 0
+    course_gained: float = 0.0
+
+
+class CalendarBarItem(BaseModel):
+    label: str
+    range_label: str
+    start_date: str
+    end_date: str
+    date: Optional[str] = None
+    week_number: Optional[int] = None
+    practised: int = 0
+    avg_accuracy: float = 0.0
+    passed: int = 0
+    course_gained: float = 0.0
+    progress: float = 0.0
+
+
+class CalendarMonthOption(BaseModel):
+    year: int
+    month: int
+    label: str
+
+
+class CalendarWeekOption(BaseModel):
+    week_number: int
+    label: str
+    range_label: str
+    start_date: str
+    end_date: str
+
+
+class CalendarProgressResponse(BaseModel):
+    year: int
+    month: int
+    month_label: str
+    mode: str
+    week_number: Optional[int] = None
+    period_start: str
+    period_end: str
+    period_label: str
+    has_any_history: bool = False
+    available_months: List[CalendarMonthOption] = []
+    available_weeks: List[CalendarWeekOption] = []
+    stats: CalendarPeriodStats
+    bars: List[CalendarBarItem] = []

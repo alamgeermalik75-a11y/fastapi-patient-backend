@@ -2,7 +2,7 @@ from datetime import datetime, timezone, timedelta, date
 from typing import List, Optional, Tuple, Dict, Any
 from sqlalchemy import select, and_, desc, asc, func
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.models.attempt import Attempt, ProgressEvent
+from app.models.attempt import Attempt, ProgressEvent, AttemptHistoryLog
 from app.models.profile import FocusSound
 from app.models.notification import Notification
 from app.schemas.attempt import (
@@ -10,9 +10,15 @@ from app.schemas.attempt import (
     AttemptResultResponse,
     AttemptResponse,
     ProgressOverviewResponse,
-    CategoryProgressDetail
+    CategoryProgressDetail,
+    CalendarProgressResponse,
 )
-from app.core.exceptions import BadRequestException
+from app.services.calendar_progress_helper import (
+    build_calendar_progress_payload,
+    compute_effective_local_date,
+    resolve_user_tz,
+)
+from app.core.exceptions import BadRequestException, AppException
 from app.curriculum.curriculum_manager import curriculum_manager, CATEGORY_ORDER, URDU_ALPHABET_SEQUENCE
 
 def get_next_alphabet(current_name: str) -> Optional[Dict[str, str]]:
@@ -32,11 +38,84 @@ class ProgressService:
         item_id = data.item_id.strip()
         new_score = data.score
         attempt_time = data.client_timestamp or datetime.now(timezone.utc)
+        clean_idem_key = (data.idempotency_key or "").strip() or None
+        tz_offset = int(data.tz_offset_minutes or 0)
+        eff_local_date = compute_effective_local_date(
+            attempt_time, tz_offset, data.iana_timezone
+        )
 
         # 1. Validate curriculum item
         if not curriculum_manager.is_valid_item(item_id, alpha_name, lvl_key):
             # Log warning or reject invalid item
             pass
+
+        # 1b. Idempotency guard for retries / offline queue flushes
+        if clean_idem_key:
+            dup_stmt = select(AttemptHistoryLog).where(
+                and_(
+                    AttemptHistoryLog.patient_uid == patient_uid,
+                    AttemptHistoryLog.idempotency_key == clean_idem_key,
+                )
+            )
+            dup_log = (await session.execute(dup_stmt)).scalar_one_or_none()
+            if dup_log is not None:
+                stmt_existing = select(Attempt).where(
+                    and_(
+                        Attempt.patient_uid == patient_uid,
+                        Attempt.item_id == item_id,
+                        Attempt.alphabet_name == alpha_name,
+                        Attempt.level_key == lvl_key,
+                    )
+                )
+                existing_att = (await session.execute(stmt_existing)).scalar_one_or_none()
+                cat_overview = await ProgressService.get_alphabet_progress_internal(session, patient_uid, alpha_name)
+                cat_detail = cat_overview["categories"].get(lvl_key, {})
+                overall_progress = await ProgressService.get_overall_progress_internal(session, patient_uid)
+                lvl_idx = CATEGORY_ORDER.index(lvl_key) if lvl_key in CATEGORY_ORDER else -1
+                next_cat_unlocked = False
+                if lvl_idx >= 0 and lvl_idx + 1 < len(CATEGORY_ORDER):
+                    next_cat = CATEGORY_ORDER[lvl_idx + 1]
+                    next_cat_unlocked = cat_overview["categories"].get(next_cat, {}).get("is_unlocked", False)
+                return AttemptResultResponse(
+                    attempt=AttemptResponse.model_validate(existing_att) if existing_att else AttemptResponse(
+                        id="0",
+                        patient_uid=patient_uid,
+                        item_id=item_id,
+                        alphabet_name=alpha_name,
+                        level_key=lvl_key,
+                        score=new_score,
+                        attempted_at=attempt_time,
+                    ),
+                    milestone_notification=None,
+                    sound_mastered=False,
+                    next_sound=None,
+                    focus_progress=cat_overview["alphabet_progress"] / 100.0,
+                    category_progress=cat_detail.get("score_percentage", 0.0),
+                    alphabet_progress=cat_overview["alphabet_progress"],
+                    overall_progress=overall_progress,
+                    improved=False,
+                    progress_earned=0,
+                    is_category_completed=cat_detail.get("is_completed", False),
+                    next_category_unlocked=next_cat_unlocked,
+                )
+
+        # Always append to attempt_history_logs
+        session.add(
+            AttemptHistoryLog(
+                patient_uid=patient_uid,
+                item_id=item_id,
+                alphabet_name=alpha_name,
+                level_key=lvl_key,
+                score=new_score,
+                passed=(new_score >= ProgressService.PASSING_SCORE_THRESHOLD),
+                client_timestamp=data.client_timestamp,
+                tz_offset_minutes=tz_offset,
+                iana_timezone=data.iana_timezone,
+                effective_local_date=eff_local_date,
+                idempotency_key=clean_idem_key,
+                source="live",
+            )
+        )
 
         # 2. Check existing unique item record
         stmt = select(Attempt).where(
@@ -469,17 +548,140 @@ class ProgressService:
         return list((await session.execute(stmt)).scalars().all())
 
     @staticmethod
+    def _extract_first_time_passes(
+        patient_events: List[ProgressEvent],
+        patient_attempts: List[Attempt],
+        user_tz: Any,
+    ) -> List[Dict[str, Any]]:
+        passes_by_item: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+        for ev in patient_events:
+            prev_sc = int(ev.previous_score or 0)
+            new_sc = int(ev.new_score or 0)
+            if new_sc >= ProgressService.PASSING_SCORE_THRESHOLD and prev_sc < ProgressService.PASSING_SCORE_THRESHOLD:
+                alpha_norm = curriculum_manager._normalize_name(ev.alphabet_name or "")
+                lvl = (ev.level_key or "words").strip()
+                it = str(ev.item_id or "").strip()
+                if not alpha_norm or not it or not ev.earned_at:
+                    continue
+                dt = ev.earned_at.astimezone(user_tz) if ev.earned_at.tzinfo else ev.earned_at.replace(tzinfo=timezone.utc).astimezone(user_tz)
+                key = (alpha_norm, lvl, it)
+                if key not in passes_by_item or dt < passes_by_item[key]["dt"]:
+                    item_count = curriculum_manager.get_category_item_count(alpha_norm, lvl)
+                    contrib = (1.0 / item_count) * 20.0 if item_count > 0 else 0.0
+                    passes_by_item[key] = {
+                        "alphabet_name": alpha_norm,
+                        "level_key": lvl,
+                        "item_id": it,
+                        "dt": dt,
+                        "date": dt.date(),
+                        "contribution": contrib,
+                    }
+
+        for a in patient_attempts:
+            sc = int(a.score or 0)
+            if sc >= ProgressService.PASSING_SCORE_THRESHOLD:
+                alpha_norm = curriculum_manager._normalize_name(a.alphabet_name or "")
+                lvl = (a.level_key or "words").strip()
+                it = str(a.item_id or "").strip()
+                if not alpha_norm or not it or not a.attempted_at:
+                    continue
+                key = (alpha_norm, lvl, it)
+                if key in passes_by_item:
+                    continue
+                dt = a.attempted_at.astimezone(user_tz) if a.attempted_at.tzinfo else a.attempted_at.replace(tzinfo=timezone.utc).astimezone(user_tz)
+                item_count = curriculum_manager.get_category_item_count(alpha_norm, lvl)
+                contrib = (1.0 / item_count) * 20.0 if item_count > 0 else 0.0
+                passes_by_item[key] = {
+                    "alphabet_name": alpha_norm,
+                    "level_key": lvl,
+                    "item_id": it,
+                    "dt": dt,
+                    "date": dt.date(),
+                    "contribution": contrib,
+                }
+
+        return list(passes_by_item.values())
+
+    @staticmethod
+    async def get_calendar_progress(
+        session: AsyncSession,
+        patient_uid: str,
+        year: Optional[int] = None,
+        month: Optional[int] = None,
+        mode: str = "monthly",
+        week_number: Optional[int] = None,
+        tz_offset_minutes: int = 0,
+        iana_timezone: Optional[str] = None,
+    ) -> CalendarProgressResponse:
+        user_tz = resolve_user_tz(tz_offset_minutes, iana_timezone)
+        today_local = datetime.now(user_tz).date()
+
+        events_stmt = select(ProgressEvent).where(ProgressEvent.patient_uid == patient_uid)
+        patient_events = list((await session.execute(events_stmt)).scalars().all())
+
+        attempts_stmt = select(Attempt).where(Attempt.patient_uid == patient_uid)
+        patient_attempts = list((await session.execute(attempts_stmt)).scalars().all())
+
+        logs_stmt = select(AttemptHistoryLog).where(AttemptHistoryLog.patient_uid == patient_uid)
+        patient_logs = list((await session.execute(logs_stmt)).scalars().all())
+
+        first_time_passes = ProgressService._extract_first_time_passes(
+            patient_events, patient_attempts, user_tz
+        )
+
+        normalized_logs: List[Dict[str, Any]] = []
+        if patient_logs:
+            for row in patient_logs:
+                normalized_logs.append({
+                    "date": row.effective_local_date,
+                    "score": int(row.score or 0),
+                })
+        else:
+            # Backwards-compatible fallback when reading pre-migration local attempts
+            for a in patient_attempts:
+                if a.attempted_at:
+                    dt = a.attempted_at.astimezone(user_tz) if a.attempted_at.tzinfo else a.attempted_at.replace(tzinfo=timezone.utc).astimezone(user_tz)
+                    normalized_logs.append({
+                        "date": dt.date(),
+                        "score": int(a.score or 0),
+                    })
+
+        payload = build_calendar_progress_payload(
+            logs=normalized_logs,
+            first_time_passes=first_time_passes,
+            year=year,
+            month=month,
+            mode=mode,
+            week_number=week_number,
+            today_local_date=today_local,
+        )
+        return CalendarProgressResponse.model_validate(payload)
+
+    @staticmethod
     async def reset_progress(session: AsyncSession, patient_uid: str) -> Dict[str, Any]:
         from sqlalchemy import delete
-        await session.execute(delete(Attempt).where(Attempt.patient_uid == patient_uid))
-        await session.execute(delete(ProgressEvent).where(ProgressEvent.patient_uid == patient_uid))
-        focus_stmt = select(FocusSound).where(FocusSound.patient_uid == patient_uid)
-        focus = (await session.execute(focus_stmt)).scalar_one_or_none()
-        if focus:
-            focus.alphabet_name = "bay"
-            focus.sound = "ب"
-            focus.progress = 0.0
-        await session.commit()
+        uid = (patient_uid or "").strip()
+        if not uid:
+            raise BadRequestException("Authenticated patient UID is required.")
+
+        try:
+            await session.execute(delete(AttemptHistoryLog).where(AttemptHistoryLog.patient_uid == uid))
+            await session.execute(delete(Attempt).where(Attempt.patient_uid == uid))
+            await session.execute(delete(ProgressEvent).where(ProgressEvent.patient_uid == uid))
+            focus_stmt = select(FocusSound).where(FocusSound.patient_uid == uid)
+            focus = (await session.execute(focus_stmt)).scalar_one_or_none()
+            if focus:
+                focus.alphabet_name = "bay"
+                focus.sound = "ب"
+                focus.progress = 0.0
+            await session.commit()
+        except AppException:
+            await session.rollback()
+            raise
+        except Exception as e:
+            await session.rollback()
+            raise AppException(status_code=500, detail="Failed to reset progress safely.") from e
+
         return {
             "status": "success",
             "message": "All progress and attempts reset to zero successfully."

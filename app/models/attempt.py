@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import Column, String, Integer, DateTime, ForeignKey, CheckConstraint, Index, UniqueConstraint, func
+from sqlalchemy import Column, String, Integer, Boolean, Date, DateTime, ForeignKey, CheckConstraint, Index, UniqueConstraint, func
 from sqlalchemy.orm import relationship
 from app.core.database import Base
 
@@ -50,3 +50,28 @@ class ProgressEvent(Base):
     )
 
     profile = relationship("Profile", back_populates="progress_events")
+
+
+class AttemptHistoryLog(Base):
+    __tablename__ = "attempt_history_logs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    patient_uid = Column(String, nullable=False, index=True)
+    item_id = Column(String, nullable=False)
+    alphabet_name = Column(String, nullable=False)
+    level_key = Column(String, nullable=False)
+    score = Column(Integer, nullable=False)
+    passed = Column(Boolean, nullable=False, default=False)
+    client_timestamp = Column(DateTime(timezone=True), nullable=True)
+    tz_offset_minutes = Column(Integer, nullable=False, default=0)
+    iana_timezone = Column(String, nullable=True)
+    effective_local_date = Column(Date, nullable=False)
+    idempotency_key = Column(String, nullable=True)
+    source = Column(String, nullable=False, default="live")
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    __table_args__ = (
+        CheckConstraint("score >= 0 AND score <= 100", name="check_history_log_score_range"),
+        UniqueConstraint("patient_uid", "idempotency_key", name="uq_history_logs_patient_idempotency"),
+        Index("idx_history_logs_patient_date", "patient_uid", "effective_local_date", "created_at"),
+    )

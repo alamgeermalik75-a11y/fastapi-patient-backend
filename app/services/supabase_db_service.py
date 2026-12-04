@@ -1,3 +1,4 @@
+import logging
 import secrets
 import string
 import time as _sys_time
@@ -6,8 +7,10 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, time, timezone
 from typing import List, Optional, Dict, Any, Tuple
 from app.core.supabase import get_supabase
-from app.core.exceptions import NotFoundException, BadRequestException, ConflictException, ForbiddenException
+from app.core.exceptions import AppException, NotFoundException, BadRequestException, ConflictException, ForbiddenException
 from app.services.progress_service import URDU_ALPHABET_SEQUENCE, get_next_alphabet
+
+logger = logging.getLogger("speech_backend.supabase_db")
 
 # In-memory thread-safe micro-caches with TTL to eliminate redundant cloud DB latency
 _cache_lock = Lock()
@@ -1071,39 +1074,44 @@ class SupabaseDbService:
 
     @staticmethod
     def delete_profile(current_uid: str) -> None:
+        uid = (current_uid or "").strip()
+        if not uid:
+            raise BadRequestException("Authenticated patient UID is required.")
+
         sb = get_supabase()
-        tables_to_delete_by_patient = [
-            "attempts",
-            "progress_events",
-            "focus_sound",
-            "notifications",
-            "patient_requests",
-            "patients",
-            "appointments",
-            "ratings",
-            "profiles",
-        ]
-        for tbl in tables_to_delete_by_patient:
-            try:
-                sb.table(tbl).delete().eq("patient_uid", current_uid).execute()
-            except Exception:
-                pass
 
-        for tbl in ["auth_tokens", "refresh_sessions"]:
-            try:
-                sb.table(tbl).delete().eq("user_id", current_uid).execute()
-            except Exception:
-                pass
-
+        # 1. Remove Supabase Auth user if one exists for this UID; tolerate
+        # only "not found" (custom-JWT patients may not have an auth.users row).
         try:
-            sb.table("users").delete().eq("id", current_uid).execute()
-        except Exception:
-            pass
+            sb.auth.admin.delete_user(uid)
+        except Exception as auth_err:
+            err_msg = str(auth_err).lower()
+            if "not found" not in err_msg and "404" not in err_msg:
+                logger.error("Failed deleting auth user for %s: %s", uid, auth_err)
+                raise AppException(
+                    status_code=502,
+                    detail="Failed to delete patient authentication account.",
+                ) from auth_err
 
+        # 2. Atomically delete all patient-owned relational rows via Postgres RPC
+        # so partial failures roll back across all tables and never return 204.
         try:
-            sb.auth.admin.delete_user(current_uid)
-        except Exception:
-            pass
+            rpc_res = sb.rpc(
+                "delete_patient_profile_atomic", {"p_patient_uid": uid}
+            ).execute()
+            rpc_data = rpc_res.data
+            if isinstance(rpc_data, list) and rpc_data:
+                rpc_data = rpc_data[0]
+            if not isinstance(rpc_data, dict) or rpc_data.get("status") != "success":
+                raise RuntimeError(f"Unexpected RPC response: {rpc_data}")
+        except AppException:
+            raise
+        except Exception as db_err:
+            logger.error("Atomic profile deletion failed for %s: %s", uid, db_err)
+            raise AppException(
+                status_code=500,
+                detail="Failed to delete patient profile atomically.",
+            ) from db_err
 
 
     @staticmethod
@@ -1254,86 +1262,94 @@ class SupabaseDbService:
         return round(avg_gain, 2)
 
     @staticmethod
-    def record_attempt(current_uid: str, item_id: str, alphabet_name: str, level_key: str, score: int) -> Dict[str, Any]:
+    def record_attempt(
+        current_uid: str,
+        item_id: str,
+        alphabet_name: str,
+        level_key: str,
+        score: int,
+        client_timestamp: Optional[datetime] = None,
+        tz_offset_minutes: Optional[int] = None,
+        iana_timezone: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
+    ) -> Dict[str, Any]:
         from app.curriculum.curriculum_manager import curriculum_manager, CATEGORY_ORDER
+        from app.services.calendar_progress_helper import compute_effective_local_date
         sb = get_supabase()
-        now_iso = datetime.now(timezone.utc).isoformat()
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
         alpha = alphabet_name.strip()
         lvl = level_key.strip()
         item = item_id.strip()
-
-        # 1. Query existing unique item record
-        existing_res = sb.table("attempts").select("*").eq("patient_uid", current_uid).eq("item_id", item).eq("alphabet_name", alpha).eq("level_key", lvl).execute()
-        existing_list = existing_res.data or []
 
         improved = False
         progress_earned = 0
         attempt_record: Dict[str, Any] = {}
         is_first_pass = False
+        deduplicated = False
+        used_atomic_rpc = False
 
-        if not existing_list:
-            # CASE A: UNIQUE ITEM -> INSERT
-            ins_res = sb.table("attempts").insert({
-                "patient_uid": current_uid,
-                "item_id": item,
-                "alphabet_name": alpha,
-                "level_key": lvl,
-                "score": score,
-                "attempted_at": now_iso
-            }).execute()
-            if ins_res.data:
-                attempt_record = dict(ins_res.data[0])
-            else:
-                attempt_record = {
-                    "id": 0,
+        # Prefer atomic Postgres RPC (writes attempt_history_logs + attempts + progress_events).
+        # Falls back cleanly to legacy table writes if Phase 2 SQL migration is not yet applied.
+        try:
+            event_dt = client_timestamp or now_dt
+            local_date = compute_effective_local_date(event_dt, tz_offset_minutes, iana_timezone)
+            rpc_payload = {
+                "p_patient_uid": current_uid,
+                "p_item_id": item,
+                "p_alphabet_name": alpha,
+                "p_level_key": lvl,
+                "p_score": score,
+                "p_client_timestamp": client_timestamp.isoformat() if client_timestamp else None,
+                "p_tz_offset_minutes": int(tz_offset_minutes or 0),
+                "p_iana_timezone": iana_timezone,
+                "p_effective_local_date": local_date.isoformat(),
+                "p_idempotency_key": idempotency_key,
+            }
+            rpc_res = sb.rpc("record_attempt_atomic", rpc_payload).execute()
+            rpc_data = rpc_res.data
+            if isinstance(rpc_data, list) and rpc_data:
+                rpc_data = rpc_data[0]
+            if isinstance(rpc_data, dict) and "attempt" in rpc_data:
+                used_atomic_rpc = True
+                deduplicated = bool(rpc_data.get("deduplicated", False))
+                improved = bool(rpc_data.get("improved", False))
+                progress_earned = int(rpc_data.get("progress_earned") or 0)
+                is_first_pass = bool(rpc_data.get("first_time_pass", False))
+                attempt_record = dict(rpc_data.get("attempt") or {})
+        except Exception as rpc_err:
+            print(f"[PROGRESS] Atomic RPC unavailable/fallback: {rpc_err}")
+
+        if not used_atomic_rpc:
+            # Legacy fallback: preserve original attempts + progress_events semantics
+            existing_res = sb.table("attempts").select("*").eq("patient_uid", current_uid).eq("item_id", item).eq("alphabet_name", alpha).eq("level_key", lvl).execute()
+            existing_list = existing_res.data or []
+
+            if not existing_list:
+                ins_res = sb.table("attempts").insert({
                     "patient_uid": current_uid,
                     "item_id": item,
                     "alphabet_name": alpha,
                     "level_key": lvl,
                     "score": score,
                     "attempted_at": now_iso
-                }
-            improved = True
-            progress_earned = score
-
-            if score >= 70:
-                is_first_pass = True
-                try:
-                    sb.table("progress_events").insert({
+                }).execute()
+                if ins_res.data:
+                    attempt_record = dict(ins_res.data[0])
+                else:
+                    attempt_record = {
+                        "id": 0,
                         "patient_uid": current_uid,
                         "item_id": item,
                         "alphabet_name": alpha,
                         "level_key": lvl,
-                        "previous_score": 0,
-                        "new_score": score,
-                        "progress_earned": score,
-                        "earned_at": now_iso
-                    }).execute()
-                    print(f"[PROGRESS] FIRST-TIME PASS recorded (new item): item={item}, alpha={alpha}, score={score}")
-                except Exception as pe_err:
-                    print(f"[PROGRESS] Failed to insert progress_events: {pe_err}")
-            else:
-                print(f"[PROGRESS] Score {score} < 70 -> No first-pass event")
-        else:
-            existing = existing_list[0]
-            old_score = existing.get("score", 0)
-            was_passed = (old_score >= 70)
-            is_now_passed = (score >= 70)
-
-            if score > old_score:
-                # CASE B: SAME ITEM + HIGHER SCORE -> UPDATE BEST SCORE
-                progress_earned = score - old_score
-                upd_res = sb.table("attempts").update({
-                    "score": score,
-                    "attempted_at": now_iso
-                }).eq("id", existing["id"]).execute()
-                if upd_res.data:
-                    attempt_record = dict(upd_res.data[0])
-                else:
-                    attempt_record = dict(existing, score=score, attempted_at=now_iso)
+                        "score": score,
+                        "attempted_at": now_iso
+                    }
                 improved = True
+                progress_earned = score
 
-                if not was_passed and is_now_passed:
+                if score >= 70:
                     is_first_pass = True
                     try:
                         sb.table("progress_events").insert({
@@ -1341,26 +1357,61 @@ class SupabaseDbService:
                             "item_id": item,
                             "alphabet_name": alpha,
                             "level_key": lvl,
-                            "previous_score": old_score,
+                            "previous_score": 0,
                             "new_score": score,
-                            "progress_earned": progress_earned,
+                            "progress_earned": score,
                             "earned_at": now_iso
                         }).execute()
-                        print(f"[PROGRESS] FIRST-TIME PASS recorded: item={item}, alpha={alpha}, old={old_score}, new={score}")
+                        print(f"[PROGRESS] FIRST-TIME PASS recorded (new item): item={item}, alpha={alpha}, score={score}")
                     except Exception as pe_err:
                         print(f"[PROGRESS] Failed to insert progress_events: {pe_err}")
                 else:
-                    print(f"[PROGRESS] Score improvement {old_score}->{score} (was_passed={was_passed}) -> NOT a new first-time pass")
+                    print(f"[PROGRESS] Score {score} < 70 -> No first-pass event")
             else:
-                # CASE C & D: SAME ITEM + EQUAL OR LOWER SCORE -> NO UPDATE
-                attempt_record = dict(existing)
-                improved = False
-                progress_earned = 0
-                print(f"[PROGRESS] NO update (current_best={old_score}, submitted={score})")
+                existing = existing_list[0]
+                old_score = existing.get("score", 0)
+                was_passed = (old_score >= 70)
+                is_now_passed = (score >= 70)
 
-        # Milestone notification ONLY on first-time pass
+                if score > old_score:
+                    progress_earned = score - old_score
+                    upd_res = sb.table("attempts").update({
+                        "score": score,
+                        "attempted_at": now_iso
+                    }).eq("id", existing["id"]).execute()
+                    if upd_res.data:
+                        attempt_record = dict(upd_res.data[0])
+                    else:
+                        attempt_record = dict(existing, score=score, attempted_at=now_iso)
+                    improved = True
+
+                    if not was_passed and is_now_passed:
+                        is_first_pass = True
+                        try:
+                            sb.table("progress_events").insert({
+                                "patient_uid": current_uid,
+                                "item_id": item,
+                                "alphabet_name": alpha,
+                                "level_key": lvl,
+                                "previous_score": old_score,
+                                "new_score": score,
+                                "progress_earned": progress_earned,
+                                "earned_at": now_iso
+                            }).execute()
+                            print(f"[PROGRESS] FIRST-TIME PASS recorded: item={item}, alpha={alpha}, old={old_score}, new={score}")
+                        except Exception as pe_err:
+                            print(f"[PROGRESS] Failed to insert progress_events: {pe_err}")
+                    else:
+                        print(f"[PROGRESS] Score improvement {old_score}->{score} (was_passed={was_passed}) -> NOT a new first-time pass")
+                else:
+                    attempt_record = dict(existing)
+                    improved = False
+                    progress_earned = 0
+                    print(f"[PROGRESS] NO update (current_best={old_score}, submitted={score})")
+
+        # Milestone notification ONLY on non-deduplicated first-time pass
         milestone_msg = None
-        if improved and score >= 70 and is_first_pass:
+        if not deduplicated and improved and score >= 70 and is_first_pass:
             milestone_msg = f"Nice work! Score: {score}%"
             try:
                 sb.table("notifications").insert({
@@ -1609,27 +1660,114 @@ class SupabaseDbService:
         }
 
     @staticmethod
+    def get_calendar_progress(
+        current_uid: str,
+        year: Optional[int] = None,
+        month: Optional[int] = None,
+        mode: str = "monthly",
+        week_number: Optional[int] = None,
+        tz_offset_minutes: int = 0,
+        iana_timezone: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        from app.services.calendar_progress_helper import (
+            resolve_user_tz,
+            parse_local_date,
+            build_calendar_progress_payload,
+        )
+        sb = get_supabase()
+        user_tz = resolve_user_tz(tz_offset_minutes, iana_timezone)
+        today_local = datetime.now(user_tz).date()
+
+        attempts_res = sb.table("attempts").select("*").eq("patient_uid", current_uid).execute()
+        attempts_data = attempts_res.data or []
+
+        events_data: List[Dict[str, Any]] = []
+        try:
+            events_res = sb.table("progress_events").select("*").eq("patient_uid", current_uid).execute()
+            events_data = events_res.data or []
+        except Exception:
+            pass
+
+        first_time_passes = SupabaseDbService._extract_first_time_passes(
+            events_data, attempts_data, user_tz
+        )
+
+        # Fetch append-only history logs; paginate safely if > 1000 rows.
+        raw_logs: List[Dict[str, Any]] = []
+        logs_table_available = True
+        try:
+            offset = 0
+            page = 1000
+            while True:
+                res = (
+                    sb.table("attempt_history_logs")
+                    .select("score,effective_local_date,client_timestamp,tz_offset_minutes,iana_timezone,created_at")
+                    .eq("patient_uid", current_uid)
+                    .range(offset, offset + page - 1)
+                    .execute()
+                )
+                batch = res.data or []
+                raw_logs.extend(batch)
+                if len(batch) < page:
+                    break
+                offset += page
+        except Exception as hist_err:
+            logs_table_available = False
+            print(f"[PROGRESS] attempt_history_logs unavailable, falling back to attempts: {hist_err}")
+
+        normalized_logs: List[Dict[str, Any]] = []
+        source_rows = raw_logs if logs_table_available else attempts_data
+        for r in source_rows:
+            d = parse_local_date(
+                r.get("effective_local_date") if logs_table_available else None,
+                r.get("client_timestamp") or r.get("attempted_at") or r.get("created_at"),
+                tz_offset_minutes,
+                iana_timezone,
+            )
+            if d is not None:
+                normalized_logs.append({
+                    "date": d,
+                    "score": int(r.get("score") or 0),
+                })
+
+        return build_calendar_progress_payload(
+            logs=normalized_logs,
+            first_time_passes=first_time_passes,
+            year=year,
+            month=month,
+            mode=mode,
+            week_number=week_number,
+            today_local_date=today_local,
+        )
+
+    @staticmethod
     def reset_progress(current_uid: str) -> Dict[str, Any]:
+        uid = (current_uid or "").strip()
+        if not uid:
+            raise BadRequestException("Authenticated patient UID is required.")
+
         sb = get_supabase()
         try:
-            sb.table("attempts").delete().eq("patient_uid", current_uid).execute()
+            rpc_res = sb.rpc(
+                "reset_patient_progress_atomic", {"p_patient_uid": uid}
+            ).execute()
+            rpc_data = rpc_res.data
+            if isinstance(rpc_data, list) and rpc_data:
+                rpc_data = rpc_data[0]
+            if not isinstance(rpc_data, dict) or rpc_data.get("status") != "success":
+                raise RuntimeError(f"Unexpected RPC response: {rpc_data}")
+        except AppException:
+            raise
         except Exception as e:
-            print(f"[RESET] Error deleting attempts: {e}")
-        try:
-            sb.table("progress_events").delete().eq("patient_uid", current_uid).execute()
-        except Exception as e:
-            print(f"[RESET] Error deleting progress_events: {e}")
-        try:
-            sb.table("focus_sound").update({
-                "alphabet_name": "bay",
-                "sound": "ب",
-                "progress": 0.0
-            }).eq("patient_uid", current_uid).execute()
-        except Exception as e:
-            print(f"[RESET] Error resetting focus_sound: {e}")
+            logger.error("Atomic reset_progress failed for %s: %s", uid, e)
+            raise AppException(
+                status_code=500,
+                detail="Failed to reset progress safely.",
+            ) from e
+
         return {
             "status": "success",
-            "message": "All progress and attempts reset to zero successfully."
+            "message": "All progress and attempts reset to zero successfully.",
         }
 
     @staticmethod

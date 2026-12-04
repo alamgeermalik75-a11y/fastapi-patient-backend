@@ -7,7 +7,8 @@ from app.schemas.attempt import (
     CreateAttemptRequest,
     AttemptResultResponse,
     AttemptResponse,
-    ProgressOverviewResponse
+    ProgressOverviewResponse,
+    CalendarProgressResponse,
 )
 from app.services.progress_service import ProgressService
 from app.config import settings
@@ -27,7 +28,15 @@ async def record_practice_attempt(
     """
     if settings.SUPABASE_SERVICE_ROLE_KEY:
         res = SupabaseDbService.record_attempt(
-            current_uid, data.item_id, data.alphabet_name, data.level_key, data.score
+            current_uid,
+            data.item_id,
+            data.alphabet_name,
+            data.level_key,
+            data.score,
+            client_timestamp=data.client_timestamp,
+            tz_offset_minutes=data.tz_offset_minutes,
+            iana_timezone=data.iana_timezone,
+            idempotency_key=data.idempotency_key,
         )
         return AttemptResultResponse(
             attempt=AttemptResponse.model_validate(res["attempt"]),
@@ -66,6 +75,45 @@ async def get_progress_overview(
         return ProgressOverviewResponse.model_validate(data)
 
     return await ProgressService.get_progress_overview(db, current_uid, alphabet_name, tz_offset_minutes=tz_offset_minutes or 0)
+
+
+@router.get("/calendar-progress", response_model=CalendarProgressResponse)
+async def get_calendar_progress(
+    year: Optional[int] = Query(None, ge=2020, le=2100),
+    month: Optional[int] = Query(None, ge=1, le=12),
+    mode: str = Query("monthly", pattern=r"^(monthly|weekly)$"),
+    week_number: Optional[int] = Query(None, ge=1, le=5),
+    tz_offset_minutes: int = Query(0, ge=-720, le=840),
+    iana_timezone: Optional[str] = Query(None, max_length=100),
+    current_uid: str = Depends(get_current_user_uid),
+    db: AsyncSession = Depends(get_db),
+):
+    """
+    Fetch period-specific Monthly or Weekly historical progress using fixed calendar blocks:
+    Week 1 (1-7), Week 2 (8-14), Week 3 (15-21), Week 4 (22-28), Week 5 (29-last day).
+    """
+    if settings.SUPABASE_SERVICE_ROLE_KEY:
+        data = SupabaseDbService.get_calendar_progress(
+            current_uid=current_uid,
+            year=year,
+            month=month,
+            mode=mode,
+            week_number=week_number,
+            tz_offset_minutes=tz_offset_minutes,
+            iana_timezone=iana_timezone,
+        )
+        return CalendarProgressResponse.model_validate(data)
+
+    return await ProgressService.get_calendar_progress(
+        session=db,
+        patient_uid=current_uid,
+        year=year,
+        month=month,
+        mode=mode,
+        week_number=week_number,
+        tz_offset_minutes=tz_offset_minutes,
+        iana_timezone=iana_timezone,
+    )
 
 @router.get("/history", response_model=List[AttemptResponse])
 async def get_practice_history(

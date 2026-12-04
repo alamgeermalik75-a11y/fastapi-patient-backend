@@ -4,7 +4,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 from app.models.profile import Profile, FocusSound
 from app.schemas.profile import ProfileCreateOrUpdate
-from app.core.exceptions import NotFoundException
+from app.core.exceptions import NotFoundException, BadRequestException, AppException
 
 class ProfileService:
     @staticmethod
@@ -87,25 +87,37 @@ class ProfileService:
 
     @staticmethod
     async def delete_profile(session: AsyncSession, patient_uid: str) -> bool:
-        from app.models.attempt import Attempt, ProgressEvent
+        from app.models.attempt import Attempt, ProgressEvent, AttemptHistoryLog
         from app.models.notification import Notification
         from app.models.appointment import Appointment
         from app.models.rating import Rating
+        from app.models.therapist import Patient, PatientRequest
+
+        uid = (patient_uid or "").strip()
+        if not uid:
+            raise BadRequestException("Authenticated patient UID is required.")
 
         try:
-            await session.execute(delete(ProgressEvent).where(ProgressEvent.patient_uid == patient_uid))
-            await session.execute(delete(Attempt).where(Attempt.patient_uid == patient_uid))
-            await session.execute(delete(FocusSound).where(FocusSound.patient_uid == patient_uid))
-            await session.execute(delete(Notification).where(Notification.patient_uid == patient_uid))
-            await session.execute(delete(Appointment).where(Appointment.patient_uid == patient_uid))
-            await session.execute(delete(Rating).where(Rating.patient_uid == patient_uid))
-        except Exception:
-            pass
+            await session.execute(delete(AttemptHistoryLog).where(AttemptHistoryLog.patient_uid == uid))
+            await session.execute(delete(ProgressEvent).where(ProgressEvent.patient_uid == uid))
+            await session.execute(delete(Attempt).where(Attempt.patient_uid == uid))
+            await session.execute(delete(FocusSound).where(FocusSound.patient_uid == uid))
+            await session.execute(delete(Notification).where(Notification.patient_uid == uid))
+            await session.execute(delete(PatientRequest).where(PatientRequest.patient_uid == uid))
+            await session.execute(delete(Patient).where(Patient.patient_uid == uid))
+            await session.execute(delete(Appointment).where(Appointment.patient_uid == uid))
+            await session.execute(delete(Rating).where(Rating.patient_uid == uid))
 
-        stmt = select(Profile).where(Profile.patient_uid == patient_uid)
-        result = await session.execute(stmt)
-        profile = result.scalar_one_or_none()
-        if profile:
-            await session.delete(profile)
-        await session.commit()
+            stmt = select(Profile).where(Profile.patient_uid == uid)
+            result = await session.execute(stmt)
+            profile = result.scalar_one_or_none()
+            if profile:
+                await session.delete(profile)
+            await session.commit()
+        except AppException:
+            await session.rollback()
+            raise
+        except Exception as e:
+            await session.rollback()
+            raise AppException(status_code=500, detail="Failed to delete patient profile safely.") from e
         return True
