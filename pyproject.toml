@@ -1,0 +1,28 @@
+[project]
+name = "speecheasy-patient-backend"
+version = "1.0.0"
+requires-python = ">=3.12"
+# Vercel installs the packages listed here. Exact versions, so every deploy
+# gets the same, tested set. Keep in step with requirements.txt.
+dependencies = [
+    "fastapi==0.165.1",
+    "uvicorn[standard]==0.55.0",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+    "sqlalchemy[asyncio]==2.1.10",
+    "asyncpg==0.32.0",
+    "aiosqlite==0.22.1",
+    "groq==1.7.0",
+    "PyJWT==2.15.1",
+    "python-multipart==0.0.34",
+    "httpx[http2]==0.28.1",
+    "h2==4.4.1",
+    "orjson==3.13.0",
+    "supabase==2.31.0",
+    "psycopg2-binary==2.9.13",
+    "email-validator==2.4.0",
+    "tzdata==2026.6",
+]
+
+[tool.vercel]
+entrypoint = "main:app"

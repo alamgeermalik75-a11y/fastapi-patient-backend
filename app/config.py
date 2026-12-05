@@ -31,8 +31,10 @@ class Settings(BaseSettings):
 
     # AI Chatbot
     GROQ_API_KEY: Optional[str] = None
-    GROQ_MODEL: str = "llama-3.3-70b-versatile"
-    GROQ_FALLBACK_MODEL: str = "llama-3.1-8b-instant"
+    # llama-3.3-70b-versatile and llama-3.1-8b-instant were shut down on Groq
+    # for developer accounts on 2026-08-16. These are the current replacements.
+    GROQ_MODEL: str = "qwen/qwen3.8-27b"
+    GROQ_FALLBACK_MODEL: str = "openai/gpt-oss-20b"
     CHAT_RATE_LIMIT: int = 20  # requests per minute per user
     CHAT_REQUEST_TIMEOUT: int = 30  # seconds
 

@@ -1,3 +1,4 @@
+import os
 import re
 from typing import AsyncGenerator
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
@@ -5,6 +6,11 @@ from sqlalchemy.orm import DeclarativeBase
 from app.config import settings
 
 db_url = settings.DATABASE_URL.strip() if settings.DATABASE_URL else "sqlite+aiosqlite:///./speecheasy.db"
+
+# Vercel functions can only write under /tmp. SQLite is the local fallback
+# when a request still opens a SQLAlchemy session.
+if os.environ.get("VERCEL") and "sqlite" in db_url:
+    db_url = "sqlite+aiosqlite:////tmp/speecheasy.db"
 
 if db_url.startswith("postgres://"):
     db_url = db_url.replace("postgres://", "postgresql+asyncpg://", 1)
