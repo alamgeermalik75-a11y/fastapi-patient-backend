@@ -1,5 +1,5 @@
 import uuid
-from sqlalchemy import Column, String, Integer, Numeric, Boolean, Time, DateTime, ForeignKey, CheckConstraint, UniqueConstraint, func
+from sqlalchemy import Column, String, Integer, Numeric, Boolean, Time, DateTime, ForeignKey, CheckConstraint, UniqueConstraint, Index, func, text
 from sqlalchemy.orm import relationship
 from app.core.database import Base
 
@@ -86,13 +86,23 @@ class PatientRequest(Base):
     parent_email = Column(String, nullable=True)
     phone = Column(String, nullable=True)
     age = Column(Integer, nullable=True)
-    status = Column(String, default="pending", nullable=False) # 'pending', 'accepted', 'rejected'
+    status = Column(String, default="pending", nullable=False) # 'pending', 'accepted', 'declined', 'rejected', 'cancelled'
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False)
 
     __table_args__ = (
-        CheckConstraint("status IN ('pending', 'accepted', 'rejected')", name="check_patient_request_status"),
-        UniqueConstraint("doctor_id", "patient_uid", "status", name="uq_doctor_patient_request_status"),
+        CheckConstraint(
+            "status IN ('pending', 'accepted', 'declined', 'rejected', 'cancelled')",
+            name="check_patient_request_status",
+        ),
+        # Only one open request per pair; history rows (cancelled etc.) may repeat.
+        Index(
+            "uq_patient_requests_pending",
+            "doctor_id", "patient_uid",
+            unique=True,
+            postgresql_where=text("status = 'pending'"),
+            sqlite_where=text("status = 'pending'"),
+        ),
     )
 
     profile = relationship("Profile", back_populates="patient_requests")

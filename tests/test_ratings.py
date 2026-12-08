@@ -16,7 +16,7 @@ async def test_ratings_lifecycle_and_average(client):
     # User 1 sets up profile
     await client.post(
         "/api/v1/profiles",
-        json={"parent_name": "P1", "child_name": "C1"},
+        json={"parent_name": "P1", "child_name": "C1", "phone": "+923001234567"},
         headers={"X-Patient-UID": "user_r1"}
     )
 
@@ -36,7 +36,7 @@ async def test_ratings_lifecycle_and_average(client):
     # User 2 sets up profile and rates 3
     await client.post(
         "/api/v1/profiles",
-        json={"parent_name": "P2", "child_name": "C2"},
+        json={"parent_name": "P2", "child_name": "C2", "phone": "+923001234567"},
         headers={"X-Patient-UID": "user_r2"}
     )
     res2 = await client.post(

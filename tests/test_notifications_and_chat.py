@@ -6,8 +6,8 @@ async def test_notifications_crud_and_isolation(client):
     headers2 = {"X-Patient-UID": "user_notif_2"}
 
     # Setup profiles
-    await client.post("/api/v1/profiles", json={"parent_name": "P1", "child_name": "C1"}, headers=headers1)
-    await client.post("/api/v1/profiles", json={"parent_name": "P2", "child_name": "C2"}, headers=headers2)
+    await client.post("/api/v1/profiles", json={"parent_name": "P1", "child_name": "C1", "phone": "+923001234567"}, headers=headers1)
+    await client.post("/api/v1/profiles", json={"parent_name": "P2", "child_name": "C2", "phone": "+923001234567"}, headers=headers2)
 
     # User 1 performs attempt that generates notification
     await client.post(

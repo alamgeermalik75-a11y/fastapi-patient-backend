@@ -16,7 +16,7 @@ async def test_appointment_slots_and_booking(client):
     # Setup profile
     await client.post(
         "/api/v1/profiles",
-        json={"parent_name": "Amina", "child_name": "Hamza"},
+        json={"parent_name": "Amina", "child_name": "Hamza", "phone": "+923001234567"},
         headers=headers
     )
 
@@ -41,7 +41,7 @@ async def test_appointment_slots_and_booking(client):
     assert book_res.status_code == 201
     appt = book_res.json()
     assert appt["patient_name"] == "Hamza"
-    assert appt["status"] == "booked"
+    assert appt["status"] == "pending"  # the therapist confirms it later
 
     # 3. Verify notification was generated
     notif_res = await client.get("/api/v1/notifications", headers=headers)
@@ -60,7 +60,7 @@ async def test_appointment_slots_and_booking(client):
     headers_user2 = {"X-Patient-UID": "user_appt_2"}
     await client.post(
         "/api/v1/profiles",
-        json={"parent_name": "Parent 2", "child_name": "Child 2"},
+        json={"parent_name": "Parent 2", "child_name": "Child 2", "phone": "+923001234567"},
         headers=headers_user2
     )
     collision_res = await client.post("/api/v1/appointments", json=book_payload, headers=headers_user2)
@@ -103,7 +103,7 @@ async def test_appointment_booking_past_date_and_outside_availability(client):
 
     await client.post(
         "/api/v1/profiles",
-        json={"parent_name": "Parent", "child_name": "Child"},
+        json={"parent_name": "Parent", "child_name": "Child", "phone": "+923001234567"},
         headers=headers
     )
 

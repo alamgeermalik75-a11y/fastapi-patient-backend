@@ -37,6 +37,13 @@ class BookingService:
         if not appts:
             return 0, False
 
+        # Only the parent's own cancellations count (same rule as the Supabase path).
+        if any("cancelled_by" in a for a in appts):
+            appts = [
+                a for a in appts
+                if (a.get("status") or "").lower() != "cancelled" or a.get("cancelled_by") == "parent"
+            ]
+
         sorted_appts = sorted(
             appts,
             key=lambda a: (
@@ -180,6 +187,7 @@ class BookingService:
         appts_dicts = [
             {
                 "status": a.status,
+                "cancelled_by": a.cancelled_by,
                 "created_at": a.created_at,
                 "appointment_date": a.appointment_date,
                 "start_time": a.start_time
@@ -226,9 +234,18 @@ class BookingService:
                 Availability.end_time >= data.end_time
             )
         )
-        is_available = (await session.execute(avail_stmt)).scalars().first()
-        if not is_available:
+        blocks = (await session.execute(avail_stmt)).scalars().all()
+        if not blocks:
             raise BadRequestException(f"Selected time is outside doctor's active availability on {day_name}")
+        # Only the 30-minute grid that the slots endpoint offers can be booked.
+        req_minutes = data.start_time.hour * 60 + data.start_time.minute
+        on_grid = data.start_time.second == 0 and any(
+            (req_minutes - (b.start_time.hour * 60 + b.start_time.minute)) % 30 == 0 for b in blocks
+        )
+        if not on_grid:
+            raise BadRequestException(
+                f"Selected time is not one of the doctor's available slots on {day_name}. Please pick a slot from the list."
+            )
 
         # 4. Check for overlapping active appointments to prevent double booking
         overlap_stmt = select(Appointment).where(
@@ -290,6 +307,7 @@ class BookingService:
         appts_dicts = [
             {
                 "status": a.status,
+                "cancelled_by": a.cancelled_by,
                 "created_at": a.created_at,
                 "appointment_date": a.appointment_date,
                 "start_time": a.start_time

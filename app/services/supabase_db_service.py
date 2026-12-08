@@ -6,6 +6,7 @@ from threading import Lock
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, time, timezone
 from typing import List, Optional, Dict, Any, Tuple
+from zoneinfo import ZoneInfo
 from app.core.supabase import get_supabase
 from app.core.exceptions import AppException, NotFoundException, BadRequestException, ConflictException, ForbiddenException
 from app.services.progress_service import URDU_ALPHABET_SEQUENCE, get_next_alphabet
@@ -18,6 +19,35 @@ _daily_tips_cache: Dict[str, Any] = {"data": None, "expires_at": 0.0}
 _therapists_list_cache: Dict[str, Any] = {}
 _therapist_by_id_cache: Dict[str, Any] = {}
 _therapist_by_code_cache: Dict[str, Any] = {}
+
+# Therapist schedules are Pakistan local time; the server itself runs in UTC.
+_PKT = ZoneInfo("Asia/Karachi")
+
+
+def _pk_now() -> datetime:
+    # Naive Pakistan wall-clock time, so it compares with datetime.combine(date, time).
+    return datetime.now(_PKT).replace(tzinfo=None)
+
+
+def _pk_today() -> date:
+    return _pk_now().date()
+
+
+def _missing_column(error: Exception, column: str) -> bool:
+    return column in str(error)
+
+
+def _set_appointment_cancelled(sb, appointment_id: Any, cancelled_by: str):
+    # cancelled_by only exists after migrations_sql/003 is run; retry without it before that.
+    try:
+        return sb.table("appointments").update(
+            {"status": "cancelled", "cancelled_by": cancelled_by}
+        ).eq("id", appointment_id).execute()
+    except Exception as e:
+        if not _missing_column(e, "cancelled_by"):
+            raise
+        return sb.table("appointments").update({"status": "cancelled"}).eq("id", appointment_id).execute()
+
 
 def _clear_therapist_cache(doctor_id: Optional[str] = None):
     with _cache_lock:
@@ -56,8 +86,9 @@ class SupabaseDbService:
         return sorted_tips
 
     @staticmethod
-    def list_therapists(status_filter: str = "approved", limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
-        cache_key = f"{status_filter}:{limit}:{offset}"
+    def list_therapists(limit: int = 50, offset: int = 0) -> List[Dict[str, Any]]:
+        # Public list: approved therapists only (pending/rejected ones carry contact details).
+        cache_key = f"approved:{limit}:{offset}"
         now = _sys_time.time()
         with _cache_lock:
             entry = _therapists_list_cache.get(cache_key)
@@ -68,7 +99,7 @@ class SupabaseDbService:
         res = (
             sb.table("therapists")
             .select("*")
-            .eq("status", status_filter)
+            .eq("status", "approved")
             .order("rating", desc=True)
             .range(offset, offset + limit - 1)
             .execute()
@@ -247,46 +278,10 @@ class SupabaseDbService:
             except Exception:
                 pass
 
-        # 2. Check if a doctor has accepted the request (synchronization guarantee)
-        accepted_req = (
-            sb.table("patient_requests")
-            .select("*")
-            .eq("patient_uid", current_uid)
-            .eq("status", "accepted")
-            .order("updated_at", desc=True)
-            .limit(1)
-            .execute()
-        )
-        if accepted_req.data:
-            req = accepted_req.data[0]
-            doc_id = req.get("doctor_id")
-            # Ensure patients table row exists and profile is synced
-            try:
-                sb.table("patients").insert({
-                    "doctor_id": doc_id,
-                    "patient_uid": current_uid,
-                    "name": req.get("patient_name") or "Child",
-                    "phone": req.get("phone"),
-                    "age": req.get("age"),
-                    "parent_email": req.get("parent_email"),
-                }).execute()
-            except Exception:
-                pass
-            try:
-                sb.table("profiles").update({"doctor_uid": doc_id}).eq("patient_uid", current_uid).execute()
-            except Exception:
-                pass
-            try:
-                doc_data = SupabaseDbService.get_therapist_by_id(doc_id)
-                return {
-                    "status": "approved",
-                    "doctor": doc_data,
-                    "request": None
-                }
-            except Exception:
-                pass
+        # An accepted request without a patients row means the link was ended
+        # (by the parent or the therapist); it must not re-create the link.
 
-        # 3. Check pending requests
+        # 2. Check pending requests
         pending = (
             sb.table("patient_requests")
             .select("*")
@@ -306,18 +301,75 @@ class SupabaseDbService:
         return {"status": "none", "doctor": None, "request": None}
 
     @staticmethod
-    def unregister_my_doctor(current_uid: str) -> None:
-        sb = get_supabase()
-        # 1. Remove all records for this patient from patients table
+    def _end_doctor_link(sb, current_uid: str) -> None:
+        """End the parent's therapist link the same way from every unlink path."""
+        linked = sb.table("patients").select("doctor_id").eq("patient_uid", current_uid).execute()
+        doctor_ids = {r.get("doctor_id") for r in (linked.data or []) if r.get("doctor_id")}
+        accepted = (
+            sb.table("patient_requests")
+            .select("id, doctor_id")
+            .eq("patient_uid", current_uid)
+            .eq("status", "accepted")
+            .execute()
+        )
+        doctor_ids |= {r.get("doctor_id") for r in (accepted.data or []) if r.get("doctor_id")}
+
+        # 1. Remove the active link
         sb.table("patients").delete().eq("patient_uid", current_uid).execute()
-        # 2. Remove / clear all requests for this patient from patient_requests table
-        sb.table("patient_requests").delete().eq("patient_uid", current_uid).execute()
-        # 3. Clear doctor_uid reference from profile
+
+        # 2. Accepted requests become 'cancelled' (the therapist app lists these as
+        #    former patients). If the DB still rejects 'cancelled' (migrations_sql/003 not run),
+        #    delete the row instead so the link cannot come back.
+        now_str = datetime.now(timezone.utc).isoformat()
+        for req in accepted.data or []:
+            try:
+                sb.table("patient_requests").update(
+                    {"status": "cancelled", "updated_at": now_str}
+                ).eq("id", req["id"]).execute()
+            except Exception as e:
+                logger.warning(f"Could not mark request {req.get('id')} cancelled, deleting it: {e}")
+                sb.table("patient_requests").delete().eq("id", req["id"]).execute()
+
+        # 3. A pending request the parent withdraws is simply removed (never a link)
+        sb.table("patient_requests").delete().eq("patient_uid", current_uid).eq("status", "pending").execute()
+
+        # 4. Cancel this pair's upcoming pending/confirmed sessions
+        if doctor_ids:
+            SupabaseDbService._cancel_future_appointments(sb, current_uid, doctor_ids)
+
+        # 5. Clear doctor_uid reference from profile
         try:
             sb.table("profiles").update({"doctor_uid": None}).eq("patient_uid", current_uid).execute()
         except Exception:
             pass
-        # 4. Insert in-app notification confirming unregistration
+
+    @staticmethod
+    def _cancel_future_appointments(sb, current_uid: str, doctor_ids: set) -> None:
+        now = _pk_now()
+        res = sb.table("appointments").select("*").eq("patient_uid", current_uid).execute()
+        for a in res.data or []:
+            if a.get("doctor_id") not in doctor_ids:
+                continue
+            if (a.get("status") or "").lower() not in ("pending", "confirmed"):
+                continue
+            try:
+                appt_date = date.fromisoformat(str(a.get("appointment_date"))[:10])
+                start_dt = datetime.combine(appt_date, SupabaseDbService._parse_time(a.get("start_time")))
+            except Exception:
+                continue
+            if start_dt <= now:
+                continue
+            try:
+                # Not the parent's own cancellation, so it never counts toward the booking lock.
+                _set_appointment_cancelled(sb, a.get("id"), "unlink")
+            except Exception as e:
+                logger.warning(f"Could not cancel appointment {a.get('id')} on unlink: {e}")
+
+    @staticmethod
+    def unregister_my_doctor(current_uid: str) -> None:
+        sb = get_supabase()
+        SupabaseDbService._end_doctor_link(sb, current_uid)
+        # Insert in-app notification confirming unregistration
         try:
             sb.table("notifications").insert({
                 "patient_uid": current_uid,
@@ -477,8 +529,22 @@ class SupabaseDbService:
         return formatted
 
     @staticmethod
+    def _candidate_slots(avail_rows: List[Dict[str, Any]], slot_date: date) -> List[Tuple[time, time]]:
+        """30-minute (start, end) slots generated from the day's availability blocks."""
+        candidate_blocks = []
+        for block in avail_rows:
+            b_start = SupabaseDbService._parse_time(block["start_time"])
+            b_end = SupabaseDbService._parse_time(block["end_time"])
+            curr = datetime.combine(slot_date, b_start)
+            end_dt = datetime.combine(slot_date, b_end)
+            while curr + timedelta(minutes=30) <= end_dt:
+                candidate_blocks.append((curr.time(), (curr + timedelta(minutes=30)).time()))
+                curr += timedelta(minutes=30)
+        return sorted(set(candidate_blocks), key=lambda x: x[0])
+
+    @staticmethod
     def get_doctor_available_slots(doctor_id: str, slot_date: date) -> Dict[str, Any]:
-        if slot_date < date.today():
+        if slot_date < _pk_today():
             return {"slots": [], "all_slots": []}
 
         sb = get_supabase()
@@ -501,19 +567,7 @@ class SupabaseDbService:
             return {"slots": [], "all_slots": []}
 
         # Generate 30-min candidate slots from doctor's active recurring schedule
-        candidate_blocks = []
-        for block in avail_res.data:
-            b_start = SupabaseDbService._parse_time(block["start_time"])
-            b_end = SupabaseDbService._parse_time(block["end_time"])
-            curr = datetime.combine(slot_date, b_start)
-            end_dt = datetime.combine(slot_date, b_end)
-            while curr + timedelta(minutes=30) <= end_dt:
-                slot_start = curr.time()
-                slot_end = (curr + timedelta(minutes=30)).time()
-                candidate_blocks.append((slot_start, slot_end))
-                curr += timedelta(minutes=30)
-
-        candidate_blocks = sorted(list(set(candidate_blocks)), key=lambda x: x[0])
+        candidate_blocks = SupabaseDbService._candidate_slots(avail_res.data, slot_date)
         if not candidate_blocks:
             return {"slots": [], "all_slots": []}
 
@@ -537,7 +591,7 @@ class SupabaseDbService:
                     a_end = (datetime.combine(slot_date, a_start) + timedelta(minutes=30)).time()
                 active_appts.append((a_start, a_end))
 
-        now = datetime.now()
+        now = _pk_now()
         available_slots: List[str] = []
         all_slots: List[Dict[str, Any]] = []
 
@@ -554,7 +608,7 @@ class SupabaseDbService:
                     is_booked = True
                     break
 
-            is_past = (slot_date == date.today() and slot_start_dt <= now)
+            is_past = (slot_date == now.date() and slot_start_dt <= now)
             formatted_time = SupabaseDbService._format_time_slot(slot_start)
 
             if is_booked:
@@ -580,14 +634,14 @@ class SupabaseDbService:
 
     @staticmethod
     def book_appointment(current_uid: str, doctor_id: str, appointment_date: date, start_time: time, end_time: time) -> Dict[str, Any]:
-        if appointment_date < date.today():
+        now = _pk_now()
+        if appointment_date < now.date():
             raise BadRequestException("Cannot book appointments in the past.")
 
-        now = datetime.now()
         req_start_dt = datetime.combine(appointment_date, start_time)
         req_end_dt = datetime.combine(appointment_date, end_time)
 
-        if appointment_date == date.today() and req_start_dt <= now:
+        if appointment_date == now.date() and req_start_dt <= now:
             raise BadRequestException("Cannot book a time slot that has already passed.")
 
         if start_time >= end_time:
@@ -598,7 +652,7 @@ class SupabaseDbService:
         # Enforce 5 continuous cancellations limit server-side
         existing_appts = (
             sb.table("appointments")
-            .select("id, status, created_at, appointment_date, start_time")
+            .select("*")  # includes cancelled_by once migrations_sql/003 has added it
             .eq("patient_uid", current_uid)
             .execute()
         )
@@ -626,15 +680,12 @@ class SupabaseDbService:
         if not avail_res.data:
             raise BadRequestException(f"Doctor does not have active working hours on {day_name}.")
 
-        within_schedule = False
-        for block in avail_res.data:
-            b_start = SupabaseDbService._parse_time(block["start_time"])
-            b_end = SupabaseDbService._parse_time(block["end_time"])
-            if b_start <= start_time and b_end >= end_time:
-                within_schedule = True
-                break
-        if not within_schedule:
-            raise BadRequestException(f"Selected time is outside doctor's active availability on {day_name}.")
+        # Only the exact 30-minute slots that GET /slots offers can be booked.
+        requested = (start_time.replace(microsecond=0), end_time.replace(microsecond=0))
+        if requested not in SupabaseDbService._candidate_slots(avail_res.data, appointment_date):
+            raise BadRequestException(
+                f"Selected time is not one of the doctor's available slots on {day_name}. Please pick a slot from the list."
+            )
 
         # 3. Check existing active appointments to prevent double booking
         app_res = (
@@ -712,12 +763,22 @@ class SupabaseDbService:
         if patient_uid is not None and appt.get("patient_uid") != patient_uid:
             raise ForbiddenException("You do not have access to this appointment.")
 
-        if appt.get("status") == "cancelled" and new_status == "cancelled":
-            raise BadRequestException("Appointment is already cancelled.")
-
-        upd = sb.table("appointments").update({
-            "status": new_status,
-        }).eq("id", appointment_id).execute()
+        current_status = (appt.get("status") or "pending").lower()
+        if patient_uid is not None:
+            # Parents may only cancel, and only a session that is still pending or confirmed.
+            if new_status != "cancelled":
+                raise ForbiddenException(
+                    "Patients can only cancel their appointments; other status changes are handled by the therapist."
+                )
+            if current_status not in ("pending", "confirmed"):
+                raise ConflictException(f"This appointment can't be cancelled because it is already {current_status}.")
+            upd = _set_appointment_cancelled(sb, appointment_id, "parent")
+        else:
+            if current_status == "cancelled" and new_status == "cancelled":
+                raise BadRequestException("Appointment is already cancelled.")
+            upd = sb.table("appointments").update({
+                "status": new_status,
+            }).eq("id", appointment_id).execute()
 
         # Send notification to patient when therapist confirms or cancels
         try:
@@ -746,6 +807,20 @@ class SupabaseDbService:
     def _calculate_continuous_cancellations(appts: List[Dict[str, Any]]) -> Tuple[int, bool]:
         if not appts:
             return 0, False
+
+        # Only the parent's own cancellations count toward the lock. Once migrations_sql/003
+        # adds appointments.cancelled_by, therapist declines / unlink cancellations
+        # (and older rows with no value) are skipped. Before that column exists
+        # there is no way to tell, so every cancellation still counts.
+        has_cancelled_by = any("cancelled_by" in a for a in appts)
+        appts = [
+            a for a in appts
+            if not (
+                has_cancelled_by
+                and (a.get("status") or "").lower() == "cancelled"
+                and a.get("cancelled_by") != "parent"
+            )
+        ]
 
         sorted_appts = sorted(
             appts,
@@ -1935,84 +2010,6 @@ class SupabaseDbService:
         sb.table("notifications").delete().eq("patient_uid", current_uid).execute()
 
     @staticmethod
-    def create_patient(
-        current_uid: str,
-        doctor_id: str,
-        name: str,
-        age: int,
-        phone: str,
-        parent_email: str,
-        accuracy: float = 0.0
-    ) -> Dict[str, Any]:
-        sb = get_supabase()
-
-        # 1. Validate doctor exists and is approved
-        doc_res = sb.table("therapists").select("*").eq("id", doctor_id).execute()
-        if not doc_res.data:
-            raise NotFoundException("Doctor not found")
-        if doc_res.data[0].get("status") != "approved":
-            raise BadRequestException("Cannot register with an unapproved doctor")
-
-        doctor = doc_res.data[0]
-
-        # 2. Check if already linked with this doctor or another
-        existing = sb.table("patients").select("*").eq("patient_uid", current_uid).execute()
-        if existing.data:
-            raise ConflictException("Patient is already registered with a therapist. Unlink first or use update.")
-
-        # 3. Insert into patients table with strict foreign key reference to patient_uid and doctor_id
-        patient_payload: Dict[str, Any] = {
-            "doctor_id": doctor_id,
-            "patient_uid": current_uid,
-            "name": name.strip(),
-            "age": int(age),
-            "phone": phone.strip(),
-            "parent_email": parent_email.strip().lower(),
-        }
-        try:
-            ins_res = sb.table("patients").insert(patient_payload).execute()
-        except Exception as e:
-            if "accuracy" in str(e).lower() and accuracy is not None:
-                patient_payload["accuracy"] = int(round(float(accuracy)))
-                ins_res = sb.table("patients").insert(patient_payload).execute()
-            else:
-                raise
-        if not ins_res.data:
-            raise BadRequestException("Failed to create patient record")
-
-        patient_record = ins_res.data[0]
-
-        # 4. Sync profile table reference (doctor_uid, child_name, phone, age)
-        try:
-            prof_sync = {
-                "doctor_uid": doctor_id,
-                "child_name": name.strip(),
-            }
-            if phone:
-                prof_sync["phone"] = phone.strip()
-            if age is not None:
-                prof_sync["age"] = int(age)
-            try:
-                sb.table("profiles").update(prof_sync).eq("patient_uid", current_uid).execute()
-            except Exception as e:
-                if "age" in str(e):
-                    prof_sync.pop("age", None)
-                    sb.table("profiles").update(prof_sync).eq("patient_uid", current_uid).execute()
-                else:
-                    pass
-        except Exception:
-            pass
-
-        # 5. Clean up pending request if any
-        try:
-            sb.table("patient_requests").delete().eq("patient_uid", current_uid).eq("doctor_id", doctor_id).execute()
-        except Exception:
-            pass
-
-        patient_record["doctor"] = doctor
-        return patient_record
-
-    @staticmethod
     def get_patient_me(current_uid: str) -> Dict[str, Any]:
         sb = get_supabase()
         res = sb.table("patients").select("*").eq("patient_uid", current_uid).execute()
@@ -2026,78 +2023,5 @@ class SupabaseDbService:
         return patient_record
 
     @staticmethod
-    def update_patient_me(
-        current_uid: str,
-        doctor_id: str,
-        name: str,
-        age: int,
-        phone: str,
-        parent_email: str,
-        accuracy: Optional[float] = None
-    ) -> Dict[str, Any]:
-        sb = get_supabase()
-        existing = sb.table("patients").select("*").eq("patient_uid", current_uid).execute()
-        if not existing.data:
-            raise NotFoundException("Patient record not found. You must create one first.")
-
-        # Validate doctor exists and is approved
-        doc_res = sb.table("therapists").select("*").eq("id", doctor_id).execute()
-        if not doc_res.data:
-            raise NotFoundException("Doctor not found")
-        if doc_res.data[0].get("status") != "approved":
-            raise BadRequestException("Cannot register with an unapproved doctor")
-
-        doctor = doc_res.data[0]
-
-        update_payload: Dict[str, Any] = {
-            "doctor_id": doctor_id,
-            "name": name.strip(),
-            "age": int(age),
-            "phone": phone.strip(),
-            "parent_email": parent_email.strip().lower(),
-        }
-        try:
-            upd_res = sb.table("patients").update(update_payload).eq("patient_uid", current_uid).execute()
-        except Exception as e:
-            if "accuracy" in str(e).lower() and accuracy is not None:
-                update_payload["accuracy"] = int(round(float(accuracy)))
-                upd_res = sb.table("patients").update(update_payload).eq("patient_uid", current_uid).execute()
-            else:
-                raise
-        if not upd_res.data:
-            raise BadRequestException("Failed to update patient record")
-
-        patient_record = upd_res.data[0]
-
-        # Sync profile table (doctor_uid, child_name, phone, age)
-        try:
-            prof_sync = {
-                "doctor_uid": doctor_id,
-                "child_name": name.strip(),
-            }
-            if phone:
-                prof_sync["phone"] = phone.strip()
-            if age is not None:
-                prof_sync["age"] = int(age)
-            try:
-                sb.table("profiles").update(prof_sync).eq("patient_uid", current_uid).execute()
-            except Exception as e:
-                if "age" in str(e):
-                    prof_sync.pop("age", None)
-                    sb.table("profiles").update(prof_sync).eq("patient_uid", current_uid).execute()
-                else:
-                    pass
-        except Exception:
-            pass
-
-        patient_record["doctor"] = doctor
-        return patient_record
-
-    @staticmethod
     def delete_patient_me(current_uid: str) -> None:
-        sb = get_supabase()
-        sb.table("patients").delete().eq("patient_uid", current_uid).execute()
-        try:
-            sb.table("profiles").update({"doctor_uid": None}).eq("patient_uid", current_uid).execute()
-        except Exception:
-            pass
+        SupabaseDbService._end_doctor_link(get_supabase(), current_uid)

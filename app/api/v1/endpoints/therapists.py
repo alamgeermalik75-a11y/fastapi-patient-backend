@@ -16,28 +16,28 @@ from app.schemas.therapist import (
 from app.core.exceptions import NotFoundException, BadRequestException, ConflictException
 from app.config import settings
 from app.services.supabase_db_service import SupabaseDbService
+from app.services.patient_service import PatientService
 
 router = APIRouter(prefix="/therapists", tags=["Therapists"])
 
 @router.get("", response_model=List[TherapistResponse])
 async def list_therapists(
-    status_filter: str = Query("approved", alias="status"),
     limit: int = Query(50, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: AsyncSession = Depends(get_db)
 ):
     """
-    List verified therapists. Defaults to status='approved'.
+    List approved therapists only (a ?status= query is ignored).
     """
     if settings.SUPABASE_SERVICE_ROLE_KEY:
         import anyio
         return await anyio.to_thread.run_sync(
-            SupabaseDbService.list_therapists, status_filter, limit, offset
+            SupabaseDbService.list_therapists, limit, offset
         )
 
     stmt = (
         select(Therapist)
-        .where(Therapist.status == status_filter)
+        .where(Therapist.status == "approved")
         .order_by(desc(Therapist.rating))
         .limit(limit)
         .offset(offset)
@@ -185,20 +185,7 @@ async def unregister_my_doctor(
         SupabaseDbService.unregister_my_doctor(current_uid)
         return None
 
-    stmt = select(Patient).where(Patient.patient_uid == current_uid)
-    res = await db.execute(stmt)
-    patient_link = res.scalar_one_or_none()
-    if patient_link:
-        await db.delete(patient_link)
-
-    pending_stmt = select(PatientRequest).where(
-        and_(PatientRequest.patient_uid == current_uid, PatientRequest.status == "pending")
-    )
-    pending_requests = (await db.execute(pending_stmt)).scalars().all()
-    for req in pending_requests:
-        await db.delete(req)
-
-    await db.commit()
+    await PatientService.delete_patient_me(db, current_uid)
     return None
 
 @router.post("/requests/{request_id}/accept", dependencies=[Depends(require_internal_key)])

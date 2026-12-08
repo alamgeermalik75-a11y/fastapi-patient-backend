@@ -2,39 +2,25 @@ from fastapi import APIRouter, Depends, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.security import get_current_user_uid
-from app.schemas.patient import PatientCreate, PatientUpdate, PatientResponse
+from app.schemas.patient import PatientResponse
 from app.services.patient_service import PatientService
 from app.services.supabase_db_service import SupabaseDbService
 from app.config import settings
+from app.core.exceptions import ForbiddenException
 
 router = APIRouter(prefix="/patients", tags=["Patients"])
 
+# A therapist link is created only when the therapist accepts the parent's
+# request (POST /therapists/request). Parents can't write doctor_id themselves.
+_LINK_ONLY_BY_REQUEST = (
+    "You can't link a therapist directly. Send a request from the therapist's page; "
+    "you are linked when the therapist accepts it."
+)
 
-@router.post("", response_model=PatientResponse, status_code=status.HTTP_201_CREATED)
-async def create_patient_record(
-    data: PatientCreate,
-    current_uid: str = Depends(get_current_user_uid),
-    db: AsyncSession = Depends(get_db)
-):
-    """
-    Create a patient record in the patients table with strict foreign key references:
-    - patient_uid references authenticated user's canonical ID (users.id)
-    - doctor_id references verified approved therapist (therapists.id)
-    - All fields (doctor_id, name, age, phone, parent_email, accuracy) are strictly required.
-    """
-    if settings.SUPABASE_SERVICE_ROLE_KEY:
-        res = SupabaseDbService.create_patient(
-            current_uid=current_uid,
-            doctor_id=data.doctor_id,
-            name=data.name,
-            age=data.age,
-            phone=data.phone,
-            parent_email=str(data.parent_email),
-            accuracy=data.accuracy
-        )
-        return PatientResponse.model_validate(res)
 
-    return await PatientService.create_patient(db, current_uid, data)
+@router.post("", status_code=status.HTTP_403_FORBIDDEN)
+async def create_patient_record(current_uid: str = Depends(get_current_user_uid)):
+    raise ForbiddenException(_LINK_ONLY_BY_REQUEST)
 
 
 @router.get("/me", response_model=PatientResponse)
@@ -53,29 +39,9 @@ async def get_my_patient_record(
     return await PatientService.get_patient_me(db, current_uid)
 
 
-@router.put("/me", response_model=PatientResponse)
-async def update_my_patient_record(
-    data: PatientUpdate,
-    current_uid: str = Depends(get_current_user_uid),
-    db: AsyncSession = Depends(get_db)
-):
-    """
-    Update the authenticated patient's clinical record and doctor assignment.
-    All fields are strictly required; nothing is optional.
-    """
-    if settings.SUPABASE_SERVICE_ROLE_KEY:
-        res = SupabaseDbService.update_patient_me(
-            current_uid=current_uid,
-            doctor_id=data.doctor_id,
-            name=data.name,
-            age=data.age,
-            phone=data.phone,
-            parent_email=str(data.parent_email),
-            accuracy=data.accuracy
-        )
-        return PatientResponse.model_validate(res)
-
-    return await PatientService.update_patient_me(db, current_uid, data)
+@router.put("/me", status_code=status.HTTP_403_FORBIDDEN)
+async def update_my_patient_record(current_uid: str = Depends(get_current_user_uid)):
+    raise ForbiddenException(_LINK_ONLY_BY_REQUEST)
 
 
 @router.delete("/me", status_code=status.HTTP_204_NO_CONTENT)
@@ -84,7 +50,7 @@ async def delete_my_patient_record(
     db: AsyncSession = Depends(get_db)
 ):
     """
-    Unregister and remove the authenticated patient's record from the patients table.
+    Unregister from the linked therapist (same effect as DELETE /therapists/my-doctor).
     """
     if settings.SUPABASE_SERVICE_ROLE_KEY:
         SupabaseDbService.delete_patient_me(current_uid)

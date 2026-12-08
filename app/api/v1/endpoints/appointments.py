@@ -15,11 +15,13 @@ from app.schemas.appointment import (
 from app.services.booking_service import BookingService
 from app.config import settings
 from app.services.supabase_db_service import SupabaseDbService
-from app.core.exceptions import NotFoundException, BadRequestException, ForbiddenException
+from app.core.exceptions import NotFoundException, ConflictException, ForbiddenException
 
 # Statuses a PATIENT is allowed to set on their own appointment.
-# Therapist-controlled statuses (confirmed / completed) are rejected here.
-PATIENT_ALLOWED_STATUSES = {"cancelled", "pending"}
+# Therapist-controlled statuses (confirmed / completed) are rejected here, and
+# "pending" too: a parent must not revive a cancelled or completed session.
+PATIENT_ALLOWED_STATUSES = {"cancelled"}
+PATIENT_CANCELLABLE_FROM = {"pending", "confirmed"}
 
 router = APIRouter(tags=["Appointments"])
 
@@ -86,9 +88,9 @@ async def update_appointment_status(
     Rules (spec section 20):
     - The appointment MUST belong to the authenticated patient (ownership
       enforced server-side; a patient can never modify someone else's).
-    - Patients may only cancel (or re-pend) their own appointment.
-    - confirmed / completed remain therapist/system-controlled and are
-      rejected with 403.
+    - Patients may only cancel their own appointment, and only while it is
+      pending or confirmed (409 otherwise).
+    - Any other status is therapist/system-controlled and rejected with 403.
     """
     if data.status not in PATIENT_ALLOWED_STATUSES:
         raise ForbiddenException(
@@ -109,10 +111,13 @@ async def update_appointment_status(
     if appointment.patient_uid != current_uid:
         raise ForbiddenException("You do not have access to this appointment.")
 
-    if appointment.status == "cancelled":
-        raise BadRequestException("Appointment is already cancelled.")
+    if appointment.status not in PATIENT_CANCELLABLE_FROM:
+        raise ConflictException(
+            f"This appointment can't be cancelled because it is already {appointment.status}."
+        )
 
     appointment.status = data.status
+    appointment.cancelled_by = "parent"
     await db.commit()
     await db.refresh(appointment)
     return appointment

@@ -314,7 +314,7 @@ async def test_jwt_authoritative_and_header_mismatch_rejected(client):
     # Matching header: accepted (backward compatibility)
     res_match = await client.post(
         "/api/v1/profiles",
-        json={"parent_name": "Auth Parent", "child_name": "Auth Child"},
+        json={"parent_name": "Auth Parent", "child_name": "Auth Child", "phone": "+923001234567"},
         headers={"Authorization": f"Bearer {token_a}", "X-Patient-UID": uid_a},
     )
     assert res_match.status_code == 201
@@ -346,7 +346,7 @@ async def test_patient_appointment_status_rules(client):
     for uid, token, child in (("AAA444", token_a, "Kid A"), ("BBB444", token_b, "Kid B")):
         res = await client.post(
             "/api/v1/profiles",
-            json={"parent_name": f"Parent {uid}", "child_name": child},
+            json={"parent_name": f"Parent {uid}", "child_name": child, "phone": "03001234567"},
             headers={"Authorization": f"Bearer {token}"},
         )
         assert res.status_code == 201

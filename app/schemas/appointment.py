@@ -1,4 +1,5 @@
 from datetime import date, time, datetime, timedelta
+from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 class CreateAppointmentRequest(BaseModel):
@@ -18,7 +19,8 @@ class CreateAppointmentRequest(BaseModel):
     @field_validator("appointment_date")
     @classmethod
     def validate_date_not_in_past(cls, v: date) -> date:
-        if v < date.today():
+        # "Today" is Pakistan's date; the server clock is UTC.
+        if v < datetime.now(ZoneInfo("Asia/Karachi")).date():
             raise ValueError("appointment_date cannot be in the past")
         return v
 

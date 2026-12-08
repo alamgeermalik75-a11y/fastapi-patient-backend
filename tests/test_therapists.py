@@ -25,7 +25,7 @@ async def test_therapist_request_flow_and_conflict(client):
     # Must create profile first
     await client.post(
         "/api/v1/profiles",
-        json={"parent_name": "Parent A", "child_name": "Child A"},
+        json={"parent_name": "Parent A", "child_name": "Child A", "phone": "+923001234567"},
         headers=headers
     )
 
@@ -69,7 +69,7 @@ async def test_therapist_request_missing_doctor_and_profile(client):
 
     # 2. Missing doctor
     headers = {"X-Patient-UID": "user_with_prof_bad_doc"}
-    await client.post("/api/v1/profiles", json={"parent_name": "P", "child_name": "C"}, headers=headers)
+    await client.post("/api/v1/profiles", json={"parent_name": "P", "child_name": "C", "phone": "+923001234567"}, headers=headers)
     res_bad_doc = await client.post(
         "/api/v1/therapists/request",
         json={"doctor_id": "nonexistent-doc-id"},

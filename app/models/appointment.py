@@ -14,6 +14,7 @@ class Appointment(Base):
     start_time = Column(Time, nullable=False)
     end_time = Column(Time, nullable=False)
     status = Column(String, default="pending", nullable=False) # 'pending', 'confirmed', 'booked', 'cancelled', 'completed'
+    cancelled_by = Column(String, nullable=True)  # 'parent', 'therapist', 'unlink' (migrations_sql/003)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     __table_args__ = (
@@ -23,7 +24,10 @@ class Appointment(Base):
             "uq_active_therapist_booking",
             "doctor_id", "appointment_date", "start_time",
             unique=True,
-            postgresql_where=text("status NOT IN ('cancelled', 'rejected', 'expired')")
+            postgresql_where=text("status NOT IN ('cancelled', 'rejected', 'expired')"),
+            # Same rule in the SQLite test database, so a cancelled booking
+            # frees the slot there too.
+            sqlite_where=text("status NOT IN ('cancelled', 'rejected', 'expired')"),
         ),
         Index("idx_active_doctor_appointments", "doctor_id", "appointment_date", "start_time"),
     )

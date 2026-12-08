@@ -30,7 +30,7 @@ async def test_cross_user_profile_isolation(client):
     # User 1 creates profile
     await client.post(
         "/api/v1/profiles",
-        json={"parent_name": "Mother 1", "child_name": "Child 1"},
+        json={"parent_name": "Mother 1", "child_name": "Child 1", "phone": "+923001234567"},
         headers={"X-Patient-UID": "user_1"}
     )
 
@@ -45,7 +45,7 @@ async def test_update_profile_preserves_focus_sound_progress(client):
     # 1. Create initial profile
     await client.post(
         "/api/v1/profiles",
-        json={"parent_name": "Father", "child_name": "Zaid", "sound": "ب", "alphabet_name": "bay"},
+        json={"parent_name": "Father", "child_name": "Zaid", "sound": "ب", "alphabet_name": "bay", "phone": "+923001234567"},
         headers=headers
     )
 
@@ -64,7 +64,7 @@ async def test_update_profile_preserves_focus_sound_progress(client):
     # 3. Update profile names
     update_res = await client.put(
         "/api/v1/profiles",
-        json={"parent_name": "Father Updated", "child_name": "Zaid Updated", "sound": "ب", "alphabet_name": "bay"},
+        json={"parent_name": "Father Updated", "child_name": "Zaid Updated", "sound": "ب", "alphabet_name": "bay", "phone": "+923001234567"},
         headers=headers
     )
     assert update_res.status_code == 200
@@ -80,7 +80,7 @@ async def test_delete_profile_cascade(client):
     # Create profile
     await client.post(
         "/api/v1/profiles",
-        json={"parent_name": "Parent", "child_name": "Child", "sound": "ب", "alphabet_name": "bay"},
+        json={"parent_name": "Parent", "child_name": "Child", "sound": "ب", "alphabet_name": "bay", "phone": "+923001234567"},
         headers=headers
     )
 
