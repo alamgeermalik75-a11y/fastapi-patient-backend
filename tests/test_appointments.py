@@ -60,7 +60,7 @@ async def test_appointment_slots_and_booking(client):
     headers_user2 = {"X-Patient-UID": "user_appt_2"}
     await client.post(
         "/api/v1/profiles",
-        json={"parent_name": "Parent 2", "child_name": "Child 2", "phone": "+923001234567"},
+        json={"parent_name": "Parent Two", "child_name": "Child Two", "phone": "+923001234567"},
         headers=headers_user2
     )
     collision_res = await client.post("/api/v1/appointments", json=book_payload, headers=headers_user2)

@@ -30,7 +30,7 @@ async def test_cross_user_profile_isolation(client):
     # User 1 creates profile
     await client.post(
         "/api/v1/profiles",
-        json={"parent_name": "Mother 1", "child_name": "Child 1", "phone": "+923001234567"},
+        json={"parent_name": "Mother One", "child_name": "Child One", "phone": "+923001234567"},
         headers={"X-Patient-UID": "user_1"}
     )
 

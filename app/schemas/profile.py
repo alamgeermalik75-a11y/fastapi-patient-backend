@@ -3,6 +3,15 @@ from typing import Optional
 from datetime import datetime
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from app.core.field_rules import (
+    CHILD_AGE_MAX,
+    CHILD_AGE_MIN,
+    CHILD_NAME_MAX,
+    PARENT_NAME_MAX,
+    clean_name,
+    clean_phone,
+)
+
 
 class FocusSoundResponse(BaseModel):
     sound: Optional[str] = None
@@ -14,20 +23,22 @@ class FocusSoundResponse(BaseModel):
 
 
 class ProfileCreateOrUpdate(BaseModel):
-    parent_name: str = Field(..., min_length=2, max_length=100)
-    child_name: str = Field(..., min_length=2, max_length=100)
-    age: Optional[int] = Field(None, ge=1, le=100, description="Child's age in years")
-    phone: str = Field(..., min_length=7, max_length=20, pattern=r"^\+?[0-9\s\-]{7,20}$", description="Parent's contact phone number")
+    parent_name: str
+    child_name: str
+    age: Optional[int] = Field(None, ge=CHILD_AGE_MIN, le=CHILD_AGE_MAX, description="Child's age in years")
+    phone: str = Field(..., description="Parent's Pakistani mobile number, e.g. 03001234567")
     sound: Optional[str] = Field(None, max_length=10)
     alphabet_name: Optional[str] = Field(None, max_length=50)
 
-    @field_validator("parent_name", "child_name")
+    @field_validator("parent_name")
     @classmethod
-    def sanitize_names(cls, v: str) -> str:
-        cleaned = v.strip()
-        if len(cleaned) < 2:
-            raise ValueError("Name must be at least 2 non-whitespace characters")
-        return cleaned
+    def check_parent_name(cls, v: str) -> str:
+        return clean_name(v, "Parent's name", PARENT_NAME_MAX)
+
+    @field_validator("child_name")
+    @classmethod
+    def check_child_name(cls, v: str) -> str:
+        return clean_name(v, "Child's name", CHILD_NAME_MAX)
 
     @field_validator("age", mode="before")
     @classmethod
@@ -43,15 +54,10 @@ class ProfileCreateOrUpdate(BaseModel):
     @field_validator("phone", mode="before")
     @classmethod
     def sanitize_phone(cls, v) -> str:
-        if v is None:
-            raise ValueError("Phone number is compulsory and cannot be empty.")
-        cleaned = str(v).strip()
-        if not cleaned:
-            raise ValueError("Phone number is compulsory and cannot be blank.")
-        cleaned = re.sub(r"\s+", " ", cleaned)
-        if not re.match(r"^\+?[0-9\s\-]{7,20}$", cleaned):
-            raise ValueError("Invalid phone number format. Must contain 7 to 20 digits, optionally starting with '+'.")
-        return cleaned
+        if v is None or not str(v).strip():
+            raise ValueError("Phone number is required.")
+        # Stored the same way for everyone: 03001234567.
+        return clean_phone(str(v))
 
     @field_validator("sound", "alphabet_name")
     @classmethod

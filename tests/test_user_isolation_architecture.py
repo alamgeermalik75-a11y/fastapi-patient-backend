@@ -346,7 +346,7 @@ async def test_patient_appointment_status_rules(client):
     for uid, token, child in (("AAA444", token_a, "Kid A"), ("BBB444", token_b, "Kid B")):
         res = await client.post(
             "/api/v1/profiles",
-            json={"parent_name": f"Parent {uid}", "child_name": child, "phone": "03001234567"},
+            json={"parent_name": "Parent Test", "child_name": child, "phone": "03001234567"},
             headers={"Authorization": f"Bearer {token}"},
         )
         assert res.status_code == 201

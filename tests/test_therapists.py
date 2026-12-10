@@ -69,7 +69,7 @@ async def test_therapist_request_missing_doctor_and_profile(client):
 
     # 2. Missing doctor
     headers = {"X-Patient-UID": "user_with_prof_bad_doc"}
-    await client.post("/api/v1/profiles", json={"parent_name": "P", "child_name": "C", "phone": "+923001234567"}, headers=headers)
+    await client.post("/api/v1/profiles", json={"parent_name": "Parent Pa", "child_name": "Child Ca", "phone": "+923001234567"}, headers=headers)
     res_bad_doc = await client.post(
         "/api/v1/therapists/request",
         json={"doctor_id": "nonexistent-doc-id"},

@@ -37,8 +37,8 @@ async def _seed_patient_full_data(
     prof_res = await client.post(
         "/api/v1/profiles",
         json={
-            "parent_name": f"Parent {uid}",
-            "child_name": f"Child {uid}",
+            "parent_name": "Parent Test",
+            "child_name": "Child Test",
             "phone": "+923001234567",
             "sound": sound,
             "alphabet_name": alpha,
@@ -66,7 +66,7 @@ async def _seed_patient_full_data(
         Patient(
             doctor_id="doc-1234-uuid",
             patient_uid=uid,
-            name=f"Child {uid}",
+            name="Child Test",
             age=7,
             phone="03001234567",
             parent_email=f"{uid}@example.com",
@@ -76,7 +76,7 @@ async def _seed_patient_full_data(
         PatientRequest(
             doctor_id="doc-1234-uuid",
             patient_uid=uid,
-            patient_name=f"Child {uid}",
+            patient_name="Child Test",
             age=7,
             status="accepted",
         )
@@ -85,7 +85,7 @@ async def _seed_patient_full_data(
         Appointment(
             doctor_id="doc-1234-uuid",
             patient_uid=uid,
-            patient_name=f"Child {uid}",
+            patient_name="Child Test",
             appointment_date=date(2026, 12, 10),
             start_time=time(appt_hour, 0),
             end_time=time(appt_hour, 30),
